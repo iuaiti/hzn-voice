@@ -3,8 +3,8 @@ mod framing;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use framing::{
-    decode_frame, downsample_to_mono_48k, encode_frame, i16_slice_to_le_bytes, le_bytes_to_i16_vec,
-    FrameType, CAPTURE_FRAME_SAMPLES, PLAYBACK_FRAME_SAMPLES, TARGET_SAMPLE_RATE,
+    CAPTURE_FRAME_SAMPLES, FrameType, PLAYBACK_FRAME_SAMPLES, TARGET_SAMPLE_RATE, decode_frame,
+    downsample_to_mono_48k, encode_frame, i16_slice_to_le_bytes, le_bytes_to_i16_vec,
 };
 use std::collections::VecDeque;
 use std::env;
@@ -79,10 +79,8 @@ fn start_capture_stream(
         guard.extend_from_slice(&mono);
         while guard.len() >= CAPTURE_FRAME_SAMPLES {
             let frame_samples: Vec<i16> = guard.drain(..CAPTURE_FRAME_SAMPLES).collect();
-            let wire = encode_frame(
-                FrameType::CapturePcm,
-                &i16_slice_to_le_bytes(&frame_samples),
-            );
+            let bytes = i16_slice_to_le_bytes(&frame_samples);
+            let wire = encode_frame(FrameType::CapturePcm, &bytes);
             if let Ok(mut out) = stdout_cap.lock() {
                 let _ = out.write_all(&wire);
                 let _ = out.flush();
@@ -109,10 +107,10 @@ fn start_capture_stream(
         SampleFormat::U16 => in_dev.build_input_stream(
             &cfg,
             move |data: &[u16], _| {
-                let f: Vec<f32> = data
-                    .iter()
-                    .map(|&s| (f32::from(s) - 32768.0) / 32768.0)
-                    .collect();
+                let mut f = Vec::with_capacity(data.len());
+                for &s in data {
+                    f.push((f32::from(s) - 32768.0) / 32768.0);
+                }
                 push_f32(&f);
             },
             |err| eprintln!("capture error: {err}"),
@@ -123,10 +121,8 @@ fn start_capture_stream(
 
     let stream = stream_res.ok()?;
     stream.play().ok()?;
-    send_status(&format!(
-        "capture:ok:{}",
-        in_dev.name().unwrap_or_else(|_| "default".into())
-    ));
+    let dev_name = in_dev.name().unwrap_or_else(|_| "default".into());
+    send_status(&format!("capture:ok:{dev_name}"));
     Some(stream)
 }
 
@@ -150,9 +146,7 @@ fn start_playback_stream(
             move |data: &mut [f32], _| {
                 let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
                 for sample in data.iter_mut() {
-                    *sample = guard
-                        .pop_front()
-                        .map_or(0.0, |s| f32::from(s) / 32768.0);
+                    *sample = guard.pop_front().map_or(0.0, |s| f32::from(s) / 32768.0);
                 }
             },
             |err| eprintln!("playback error: {err}"),
@@ -174,10 +168,8 @@ fn start_playback_stream(
 
     let stream = out_res.ok()?;
     stream.play().ok()?;
-    send_status(&format!(
-        "playback:ok:{}",
-        out_dev.name().unwrap_or_else(|_| "default".into())
-    ));
+    let dev_name = out_dev.name().unwrap_or_else(|_| "default".into());
+    send_status(&format!("playback:ok:{dev_name}"));
     Some(stream)
 }
 
@@ -196,12 +188,8 @@ fn run_bridge(input_name: Option<String>, output_name: Option<String>) {
     };
 
     let _in_stream = start_capture_stream(&host, input_name.as_deref(), &stdout, &send_status);
-    let _out_stream = start_playback_stream(
-        &host,
-        output_name.as_deref(),
-        &playback_queue,
-        &send_status,
-    );
+    let _out_stream =
+        start_playback_stream(&host, output_name.as_deref(), &playback_queue, &send_status);
 
     // Read framed playback PCM from stdin until EOF
     let mut stdin = io::stdin();
@@ -216,8 +204,7 @@ fn run_bridge(input_name: Option<String>, output_name: Option<String>) {
                     match kind {
                         FrameType::PlaybackPcm => {
                             let samples = le_bytes_to_i16_vec(payload);
-                            let mut guard =
-                                playback_queue.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = playback_queue.lock().unwrap_or_else(|e| e.into_inner());
                             // Cap buffered audio at ~200 ms (10 x 20ms frames) to avoid latency build-up.
                             while guard.len() > PLAYBACK_FRAME_SAMPLES * 10 {
                                 guard.pop_front();
@@ -226,8 +213,7 @@ fn run_bridge(input_name: Option<String>, output_name: Option<String>) {
                         }
                         FrameType::Control => {
                             if payload == b"clear" {
-                                let mut guard =
-                                    playback_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut guard = playback_queue.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.clear();
                             }
                         }

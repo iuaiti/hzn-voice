@@ -61,7 +61,7 @@ export function encodeBridgeFrame(type: BridgeFrameType, payload: Uint8Array): B
 export class NativeCpalBackend implements AudioBackend {
   readonly kind = 'native' as const;
   private child: ChildProcess | null = null;
-  private rxBuf = Buffer.alloc(0);
+  private rxBuf: Buffer = Buffer.alloc(0);
 
   constructor(private readonly helperPath: string) {}
 

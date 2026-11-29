@@ -14,11 +14,11 @@
     "packages/voice-server"
   ],
   "scripts": {
-    "lint": "eslint packages/*/src packages/*/test",
+    "lint": "eslint packages/protocol-common/src packages/protocol-common/test packages/companion/src packages/companion/test packages/voice-server/src packages/voice-server/test",
     "typecheck": "tsc -b packages/protocol-common packages/companion packages/voice-server && tsc -p packages/protocol-common/tsconfig.test.json --noEmit && tsc -p packages/companion/tsconfig.test.json --noEmit && tsc -p packages/voice-server/tsconfig.test.json --noEmit",
     "build": "tsc -b packages/protocol-common packages/companion packages/voice-server",
     "build:tests": "tsc -p packages/protocol-common/tsconfig.test.json && tsc -p packages/companion/tsconfig.test.json && tsc -p packages/voice-server/tsconfig.test.json",
-    "test": "npm run build && npm run build:tests && node --test packages/*/dist-test/test/*.test.js",
+    "test": "npm run build && npm run build:tests && node --test packages/protocol-common/dist-test/test/*.test.js packages/companion/dist-test/test/*.test.js packages/voice-server/dist-test/test/*.test.js",
     "bundle:companion": "node packages/companion/scripts/bundle.mjs"
   },
   "devDependencies": {

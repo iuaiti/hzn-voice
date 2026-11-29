@@ -55,7 +55,7 @@ fn pull_settings(host: &dyn ClientHost, st: &mut VoiceState) {
         st.nametag_icons = v;
     }
     if let Some(v) = host.setting_choice("ipc_mode") {
-        st.ipc_mode = IpcMode::from_choice(v);
+        st.ipc_mode = IpcMode::from_choice(v as usize);
     }
 }
 

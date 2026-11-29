@@ -250,11 +250,12 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         0xFFE2_E8F0,
         false,
     );
+    let group_type_label = st.selected_group_type_label();
     draw_button(
         draw,
         &mut st.menu_regions,
         [px + pw - 178.0, gy, 56.0, 20.0],
-        st.selected_group_type_label(),
+        group_type_label,
         false,
         mouse,
         MenuAction::CycleGroupType,
