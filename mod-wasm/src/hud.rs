@@ -68,8 +68,10 @@ pub fn draw_hud(
         ("WHISP", 0xFF38_BDF8)
     } else if status.transmitting || st.ptt_latched {
         ("TALK", 0xFF4A_DE80)
+    } else if st.effective_activation_mode() == "vad" {
+        ("VAD", 0xFFE2_E8F0)
     } else {
-        ("IDLE", 0xFFE2_E8F0)
+        ("PTT", 0xFFE2_E8F0)
     };
 
     let conn_color = if status.connected { 0xFF4A_DE80 } else { 0xFFFB_BF24 };
@@ -193,8 +195,9 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     draw.text(&title, [px + 12.0, py + 10.0], 0xFF38_BDF8, true);
 
     // Top toggle buttons
-    let bw = (pw - 42.0) / 4.0;
+    let bw = (pw - 48.0) / 5.0;
     let by = py + 28.0;
+    let act_mode = st.effective_activation_mode().to_owned();
     draw_button(
         draw,
         &mut st.menu_regions,
@@ -208,7 +211,16 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         draw,
         &mut st.menu_regions,
         [px + 18.0 + bw, by, bw, 20.0],
-        if st.deafened { "Deafen: ON" } else { "Deafen: OFF" },
+        if act_mode == "vad" { "Mode: VAD" } else { "Mode: PTT" },
+        act_mode == "vad",
+        mouse,
+        MenuAction::ToggleActivationMode,
+    );
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [px + 24.0 + bw * 2.0, by, bw, 20.0],
+        if st.deafened { "Deafen: ON" } else { "Deafen" },
         st.deafened,
         mouse,
         MenuAction::ToggleDeafen,
@@ -216,7 +228,7 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     draw_button(
         draw,
         &mut st.menu_regions,
-        [px + 24.0 + bw * 2.0, by, bw, 20.0],
+        [px + 30.0 + bw * 3.0, by, bw, 20.0],
         if st.enabled { "Voice: ON" } else { "Voice: OFF" },
         !st.enabled,
         mouse,
@@ -225,8 +237,8 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     draw_button(
         draw,
         &mut st.menu_regions,
-        [px + 30.0 + bw * 3.0, by, bw, 20.0],
-        if st.mic_test { "Mic Test: ON" } else { "Mic Test" },
+        [px + 36.0 + bw * 4.0, by, bw, 20.0],
+        if st.mic_test { "Test: ON" } else { "Mic Test" },
         st.mic_test,
         mouse,
         MenuAction::ToggleMicTest,
@@ -239,6 +251,10 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     let norm = ((status.mic_level_db + 60.0) / 60.0).clamp(0.0, 1.0);
     let fill_col = if status.transmitting { 0xFF4A_DE80 } else { 0xFF38_BDF8 };
     draw.fill([px + 12.0, meter_y, meter_w * norm, 8.0], fill_col);
+    if act_mode == "vad" {
+        let vad_x = px + 12.0 + meter_w * ((-45.0_f32 + 60.0) / 60.0);
+        draw.fill([vad_x, meter_y - 1.0, 2.0, 10.0], 0xFFFB_BF24);
+    }
 
     // Group creation bar
     let gy = py + 72.0;

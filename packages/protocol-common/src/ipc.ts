@@ -5,6 +5,7 @@ export const IPC_PLUGIN_CHANNEL = 'hzn_voice:ipc';
 
 export type ProtocolKind = 'none' | 'svc' | 'hzn';
 export type GroupType = 'normal' | 'open' | 'isolated';
+export type ActivationModeKind = 'ptt' | 'vad';
 
 export interface SpatialPlayerSnapshot extends Vec3 {
   uuid: string;
@@ -33,6 +34,7 @@ export interface ModControlMessage {
   deafened: boolean;
   disabled: boolean;
   micTest: boolean;
+  activationMode?: ActivationModeKind;
 }
 
 export interface ModSpatialMessage {
@@ -112,6 +114,7 @@ export interface CompanionStatusMessage {
   players: VoicePlayerView[];
   groups: VoiceGroupView[];
   myGroupId?: string;
+  activationMode?: ActivationModeKind;
   lastError?: string;
 }
 

@@ -334,3 +334,90 @@ test('SvcAdapter startProactiveHandshake registers channels and falls back 21 ->
     await new Promise<void>((resolve) => udpServer.close(() => resolve()));
   }
 });
+
+test('SvcAdapter requests fresh secret on UDP keep-alive timeout recovery', async () => {
+  const secret = crypto.randomBytes(16);
+  const playerUuid = '11111111-2222-4333-8444-555555555555';
+  const sentPluginPackets: Array<{ channel: string; data: Buffer }> = [];
+  const udpServer = dgram.createSocket('udp4');
+
+  udpServer.on('message', (raw, rinfo) => {
+    const hdr = decodeClientUdpDatagramHeader(raw);
+    if (!hdr) return;
+    const msg = decodeSvcUdpInner(decryptSvcPayload(secret, hdr.encryptedPayload, 'gcm'), 20);
+    if (msg.id === SvcUdpPacketId.Authenticate) {
+      udpServer.send(
+        encodeServerUdpDatagram(secret, { id: SvcUdpPacketId.AuthenticateAck }, 20, 'gcm'),
+        rinfo.port,
+        rinfo.address,
+      );
+    } else if (msg.id === SvcUdpPacketId.ConnectionCheck) {
+      udpServer.send(
+        encodeServerUdpDatagram(secret, { id: SvcUdpPacketId.ConnectionCheckAck }, 20, 'gcm'),
+        rinfo.port,
+        rinfo.address,
+      );
+    }
+  });
+
+  await new Promise<void>((resolve) => udpServer.bind(0, '127.0.0.1', resolve));
+  const udpPort = udpServer.address().port;
+
+  let secretReqCount = 0;
+  let resolveSecondRequest: (() => void) | null = null;
+  const secondRequestPromise = new Promise<void>((resolve) => {
+    resolveSecondRequest = resolve;
+  });
+
+  const adapter = new SvcAdapter({
+    mcServerHost: '127.0.0.1',
+    preferredCompatVersion: 20,
+    reconnectDelayMs: 50,
+    sendPluginPayload: (channel, data) => {
+      sentPluginPackets.push({ channel, data });
+      if (channel === 'voicechat:request_secret') {
+        secretReqCount++;
+        if (secretReqCount >= 2) {
+          resolveSecondRequest?.();
+        }
+      }
+    },
+  });
+
+  const disconnectedReasons: Array<string | undefined> = [];
+  adapter.on('disconnected', (reason) => disconnectedReasons.push(reason));
+
+  try {
+    adapter.onServerRegisteredChannels(['voicechat:secret', 'voicechat:update_state']);
+    const connectedPromise = new Promise<void>((resolve) => adapter.once('connected', resolve));
+    adapter.onServerPluginPayload(
+      'voicechat:secret',
+      encodeSecretPacket(
+        {
+          secret,
+          connectionId: playerUuid,
+          serverPort: udpPort,
+          playerUuid,
+          codec: 0,
+          mtuSize: 1024,
+          voiceChatDistance: 48,
+          keepAlive: 250,
+          groupsEnabled: true,
+          voiceHost: '',
+          allowRecording: false,
+        },
+        20,
+      ),
+    );
+    await connectedPromise;
+
+    await secondRequestPromise;
+    assert.ok(disconnectedReasons.includes('timeout'));
+    assert.ok(
+      sentPluginPackets.filter((p) => p.channel === 'voicechat:request_secret').length >= 2,
+    );
+  } finally {
+    adapter.disconnect();
+    await new Promise<void>((resolve) => udpServer.close(() => resolve()));
+  }
+});

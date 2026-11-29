@@ -14,5 +14,7 @@
   "hzn_voice.setting.nametag_icons": "Show Player Name Tag Icons",
   "hzn_voice.setting.nametag_icons.tip": "Draw speaking and muted indicators beside other players' name tags.",
   "hzn_voice.setting.ipc_mode": "Companion IPC Transport",
-  "hzn_voice.setting.ipc_mode.tip": "Auto uses in-band proxy IPC when available and falls back to Horizon data files on online-mode servers."
+  "hzn_voice.setting.ipc_mode.tip": "Auto uses in-band proxy IPC when available and falls back to Horizon data files on online-mode servers.",
+  "hzn_voice.setting.activation_mode": "Mic Activation Mode",
+  "hzn_voice.setting.activation_mode.tip": "Choose Voice (VAD) for automatic speech detection or Push-to-Talk (Caps Lock by default). Can also be toggled inside the Voice Menu (V)."
 }

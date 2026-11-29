@@ -26,7 +26,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.2',
+            modVersion: '0.1.3',
             transport: 'files',
           },
           {
@@ -110,7 +110,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.2',
+            modVersion: '0.1.3',
             transport: 'files',
           },
         ],

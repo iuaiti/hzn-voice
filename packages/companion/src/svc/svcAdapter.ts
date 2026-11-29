@@ -499,6 +499,17 @@ export class SvcAdapter extends VoiceAdapter {
       return;
     }
 
+    if (
+      this.connected &&
+      (msg.id === SvcUdpPacketId.KeepAlive ||
+        msg.id === SvcUdpPacketId.Ping ||
+        msg.id === SvcUdpPacketId.PlayerSound ||
+        msg.id === SvcUdpPacketId.GroupSound ||
+        msg.id === SvcUdpPacketId.LocationSound)
+    ) {
+      this.lastKeepAliveMs = Date.now();
+    }
+
     switch (msg.id) {
       case SvcUdpPacketId.AuthenticateAck: {
         if (!this.authenticated) {
@@ -605,9 +616,13 @@ export class SvcAdapter extends VoiceAdapter {
     this.emitState();
 
     if (this.secretData && this.voiceTarget && !this.reconnectTimer) {
-      const delay = this.options.reconnectDelayMs ?? 10_000;
+      const delay = this.options.reconnectDelayMs ?? 3_000;
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
+        if (reason === 'timeout') {
+          this.emit('notice', 'info', 'SVC UDP timed out, requesting fresh secret...');
+          this.requestSecret(this.compatVersion);
+        }
         if (this.secretData && this.voiceTarget) {
           this.connectUdp();
         }

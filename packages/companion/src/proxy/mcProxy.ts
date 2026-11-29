@@ -322,12 +322,20 @@ export class McProxy extends EventEmitter<McProxyEvents> {
             this.activeSession.protocolVersion = protocolVersion;
           }
           this.activeIds = getPacketIdsForProtocol(protocolVersion);
+          const rewrittenBody = new ByteWriter()
+            .writeVarInt(protocolVersion)
+            .writeString(this.options.targetHost, 255)
+            .writeUInt16(this.options.targetPort)
+            .writeVarInt(nextState)
+            .toBuffer();
+          this.activeUpstream?.write(encodeMcPacket(0, rewrittenBody, -1));
           if (nextState === 1) {
             this.activePhase = 'status';
             enableRawPassthrough(false);
           } else {
             this.activePhase = 'login';
           }
+          return false;
         }
         return true;
       }

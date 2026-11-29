@@ -15,7 +15,7 @@ import {
 function makeHandshakeBody(nextState: number): Buffer {
   return new ByteWriter()
     .writeVarInt(MC_PROTOCOL_26_3)
-    .writeString('127.0.0.1')
+    .writeString('proxy-client.local')
     .writeUInt16(25566)
     .writeVarInt(nextState)
     .toBuffer();
@@ -62,6 +62,7 @@ async function readPackets(
 test('McProxy forwards MC 26.3 compressed packets and intercepts hzn_voice:ipc + voicechat:*', async () => {
   const serverReceivedPayloads: Array<{ packetId: number; body: Buffer }> = [];
   const serverRegisterChannels: string[] = [];
+  let receivedHandshake: { serverAddress: string; serverPort: number } | null = null;
 
   const mockMcServer = net.createServer((sock) => {
     const framer = new McPacketFramer();
@@ -72,6 +73,12 @@ test('McProxy forwards MC 26.3 compressed packets and intercepts hzn_voice:ipc +
       let frame;
       while ((frame = framer.nextFrame()) !== null) {
         if (phase === 'handshaking') {
+          const r = new ByteReader(frame.body);
+          r.readVarInt();
+          receivedHandshake = {
+            serverAddress: r.readString(255),
+            serverPort: r.readUInt16(),
+          };
           phase = 'login';
         } else if (phase === 'login') {
           if (frame.packetId === PROTOCOL_777_IDS.login.c2s.hello) {
@@ -208,6 +215,7 @@ test('McProxy forwards MC 26.3 compressed packets and intercepts hzn_voice:ipc +
     assert.deepEqual(echoed[0]!.body, gamePayload);
 
     // Verify server NEVER received hzn_voice:ipc, while forwarding gameplay packet 0x33
+    assert.deepEqual(receivedHandshake, { serverAddress: '127.0.0.1', serverPort });
     assert.equal(serverRegisterChannels.includes(HZN_IPC_CHANNEL), false);
     assert.ok(serverReceivedPayloads.some((p) => p.packetId === 0x33));
     assert.equal(proxyEvents.ipc.length, 1);

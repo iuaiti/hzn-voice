@@ -16,8 +16,8 @@ Companion-based dual-protocol proximity voice chat client, Horizon WASM mod (`hz
   - Transparent pass-through framing proxy (`127.0.0.1:25566`) forwarding gameplay packets unmodified.
   - **Offline / LAN servers:** Intercepts `voicechat:*` and in-band `hzn_voice:ipc` directly (stripping IPC frames before upstream).
   - **`online-mode=true` servers:** Switches automatically to raw TCP passthrough upon observing `login.hello` (Encryption Request) so Horizon authenticates with Mojang natively (no second Minecraft login), while `hzn_voice.hmod` relays `voicechat:*` control payloads via Horizon's atomic `data_files()` IPC bridge.
-- **Audio Engine:** 48 kHz mono Opus encode/decode, Push-to-Talk (hold & toggle), Voice Activity Detection (dBFS threshold + holdover), mic gain, mute, deafen, mic test loopback, per-speaker jitter buffer with concealment, and 3D distance attenuation + constant-power stereo panning.
-- **Horizon WASM Mod (`mod-wasm/`):** Keybinds (`V` Menu, `Mouse 4` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen), Voice HUD, active group panel (F3-aware), 3D speaker name tag icons, and interactive Voice Menu.
+- **Audio Engine:** 48 kHz mono Opus encode/decode, Voice Activity Detection (default `VAD` with `-45 dBFS` threshold + holdover), Push-to-Talk (`Caps Lock` default hold/toggle), in-game `Mode: VAD / PTT` switch (`V` Voice Menu), mic gain, mute, deafen, mic test loopback, per-speaker jitter buffer with concealment, and 3D distance attenuation + constant-power stereo panning.
+- **Horizon WASM Mod (`mod-wasm/`):** Keybinds (`V` Menu, `Caps Lock` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen), Voice HUD, active group panel (F3-aware), 3D speaker name tag icons, and interactive Voice Menu.
 
 ---
 
@@ -29,16 +29,18 @@ Download from **GitHub Releases** (built completely on GitHub Actions):
 
 ### Running the Companion
 
-**Via local Minecraft proxy (recommended for offline/LAN or direct testing):**
+**Via local Minecraft proxy (recommended for offline/AuthMe/LAN servers — zero-`fsync` in-band IPC + 10 Hz 3D positional audio):**
 ```sh
 ./hzn-voice --target=your.mc.server:25565 --listen=127.0.0.1:25566
 ```
 Then connect Horizon Rust to `127.0.0.1:25566`.
 
-**Online-mode server (without proxy or with proxy automatic passthrough):**
+**Online-mode server (or direct connection using Horizon data-file IPC):**
 ```sh
 ./hzn-voice --target=play.example.com:25565 --horizon-dir=/path/to/horizon
 ```
+
+- **Switching Mic Activation (`VAD` vs `PTT`):** Voice Activity Detection (`vad`) is enabled by default so you can speak immediately. Press `V` in-game and click `Mode: VAD` / `Mode: PTT` (or pass `--activation=ptt` on the Companion CLI, default PTT key `Caps Lock`).
 
 **HZN Voice Protocol (`HZN1`) mode + server:**
 ```sh

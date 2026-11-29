@@ -57,6 +57,17 @@ fn pull_settings(host: &dyn ClientHost, st: &mut VoiceState) {
     if let Some(v) = host.setting_choice("ipc_mode") {
         st.ipc_mode = IpcMode::from_choice(v as usize);
     }
+    if let Some(v) = host.setting_choice("activation_mode") {
+        let idx = v as usize;
+        if idx != st.activation_setting_choice {
+            st.activation_setting_choice = idx;
+            st.activation_override = match idx {
+                1 => Some("vad".to_owned()),
+                2 => Some("ptt".to_owned()),
+                _ => None,
+            };
+        }
+    }
 }
 
 fn send_custom_payload(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
@@ -105,7 +116,7 @@ fn maybe_write_file_outbox(host: &dyn ClientHost, force_disconnect: bool) {
         } else if st.outbox_urgent_dirty {
             2
         } else {
-            10
+            6
         };
         if !force_disconnect
             && st.last_file_write_tick != 0
@@ -304,6 +315,15 @@ impl Hooks for HznVoiceMod {
             )
             .tooltip("hzn_voice.setting.ipc_mode.tip"),
         );
+        let _ = r.register_setting(
+            SettingSpec::choice(
+                "activation_mode",
+                "hzn_voice.setting.activation_mode",
+                ["Auto (Companion)", "Voice (VAD)", "Push-to-Talk"],
+                0,
+            )
+            .tooltip("hzn_voice.setting.activation_mode.tip"),
+        );
     }
 
     fn setting_changed(&self, host: &mut dyn ClientHost, _: &mut SettingChangedEvent<'_>) {
@@ -342,13 +362,7 @@ impl Hooks for HznVoiceMod {
             with_state(|st| {
                 // Only relay SVC payloads over file IPC when proxy in-band is inactive (online-mode/direct).
                 if st.ipc_mode != IpcMode::ProxyInBand && !st.proxy_in_band_seen {
-                    let seq = st.next_seq();
-                    st.push_ipc(ModToCompanionMessage::SvcServerPayload {
-                        v: IPC_VERSION,
-                        seq,
-                        channel,
-                        data_base64: encoded,
-                    });
+                    st.push_svc_server_payload(channel, encoded);
                 }
             });
         }
@@ -370,8 +384,9 @@ impl Hooks for HznVoiceMod {
         });
         if flush_proxy {
             flush_proxy_ipc(host);
+        } else {
+            maybe_write_file_outbox(host, true);
         }
-        maybe_write_file_outbox(host, true);
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
@@ -491,34 +506,35 @@ impl Hooks for HznVoiceMod {
             let spatial_due =
                 st.companion_status.connected || st.proxy_in_band_seen || st.file_ipc_peer_seen;
             let spatial_interval = if st.proxy_in_band_seen { 2 } else { 10 };
-            if spatial_due
-                && st.tick_counter % spatial_interval == 0
-                && let Some(cam) = &camera
-            {
+            if spatial_due && st.tick_counter % spatial_interval == 0 {
                 let (players, ent_map) = collect_spatial_players(host, st);
                 st.entity_to_uuid.clear();
                 for (eid, uuid) in ent_map {
                     st.entity_to_uuid.insert(eid, uuid);
                 }
-                let force_heartbeat = st.tick_counter % 40 == 0;
-                if st.should_queue_spatial(
-                    cam.position[0],
-                    cam.position[1],
-                    cam.position[2],
-                    cam.yaw,
-                    players.len(),
-                    force_heartbeat,
-                ) {
-                    st.queue_spatial(
-                        ListenerPoseDto {
-                            x: cam.position[0],
-                            y: cam.position[1],
-                            z: cam.position[2],
-                            yaw_deg: cam.yaw,
-                        },
-                        cam.dimension.clone(),
-                        players,
-                    );
+                if (st.proxy_in_band_seen || st.ipc_mode == IpcMode::ProxyInBand)
+                    && let Some(cam) = &camera
+                {
+                    let force_heartbeat = st.tick_counter % 40 == 0;
+                    if st.should_queue_spatial(
+                        cam.position[0],
+                        cam.position[1],
+                        cam.position[2],
+                        cam.yaw,
+                        players.len(),
+                        force_heartbeat,
+                    ) {
+                        st.queue_spatial(
+                            ListenerPoseDto {
+                                x: cam.position[0],
+                                y: cam.position[1],
+                                z: cam.position[2],
+                                yaw_deg: cam.yaw,
+                            },
+                            cam.dimension.clone(),
+                            players,
+                        );
+                    }
                 }
             }
         });

@@ -53,6 +53,8 @@ pub enum ModToCompanionMessage {
         deafened: bool,
         disabled: bool,
         mic_test: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_mode: Option<String>,
     },
     #[serde(rename = "spatial", rename_all = "camelCase")]
     Spatial {
@@ -162,6 +164,8 @@ pub struct CompanionStatusMessage {
     #[serde(default)]
     pub my_group_id: Option<String>,
     #[serde(default)]
+    pub activation_mode: Option<String>,
+    #[serde(default)]
     pub last_error: Option<String>,
 }
 
@@ -236,11 +240,13 @@ mod tests {
             deafened: false,
             disabled: false,
             mic_test: false,
+            activation_mode: Some("vad".to_owned()),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"control\""));
         assert!(json.contains("\"pttActive\":true"));
         assert!(json.contains("\"micTest\":false"));
+        assert!(json.contains("\"activationMode\":\"vad\""));
     }
 
     #[test]

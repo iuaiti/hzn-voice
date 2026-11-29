@@ -18,6 +18,8 @@ import {
   type ActivationSettings,
 } from './vad.js';
 
+const EMPTY_PLAYER_POSITIONS: ReadonlyMap<string, Vec3> = new Map();
+
 interface SpeakerStreamState {
   channelId: string;
   senderUuid: string;
@@ -59,6 +61,7 @@ export class AudioEngine {
   private micLevelDb = LOWEST_DBFS;
 
   private listener: ListenerPose = { x: 0, y: 64, z: 0, yawDeg: 0 };
+  private lastSpatialUpdateMs = 0;
   private settings: ActivationSettings;
   private mixSettings: MixSettings;
   private inputDevice: string | undefined;
@@ -163,10 +166,15 @@ export class AudioEngine {
 
   updateSpatial(listener: ListenerPose, players: Array<{ uuid: string } & Vec3>): void {
     this.listener = listener;
+    this.lastSpatialUpdateMs = Date.now();
     this.playerPositions.clear();
     for (const p of players) {
       this.playerPositions.set(p.uuid, { x: p.x, y: p.y, z: p.z });
     }
+  }
+
+  getActivationMode(): ActivationMode {
+    return this.settings.mode;
   }
 
   setPlayerVolume(uuid: string, volume: number): void {
@@ -307,10 +315,15 @@ export class AudioEngine {
       });
     }
 
+    const activePositions =
+      this.lastSpatialUpdateMs > 0 && now - this.lastSpatialUpdateMs <= 5000
+        ? this.playerPositions
+        : EMPTY_PLAYER_POSITIONS;
+
     const mixedStereo = mixStereoFrame(
       inputs,
       this.listener,
-      this.playerPositions,
+      activePositions,
       this.mixSettings,
     );
     if (inputs.length > 0 || !this.settings.deafened) {

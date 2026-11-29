@@ -153,7 +153,7 @@ export class CompanionRuntime {
       await this.startHznAdapter();
     }
 
-    this.statusTimer = setInterval(() => this.pushStatusSnapshot(), 150);
+    this.statusTimer = setInterval(() => this.pushStatusSnapshot(), 250);
     this.statusTimer.unref();
     this.pushStatusSnapshot();
 
@@ -196,6 +196,7 @@ export class CompanionRuntime {
       players: adapterSnap?.players ?? [],
       groups: adapterSnap?.groups ?? [],
       myGroupId: adapterSnap?.myGroupId,
+      activationMode: this.audioEngine.getActivationMode(),
       lastError: adapterSnap?.lastError ?? this.lastError,
     };
   }
@@ -342,6 +343,13 @@ export class CompanionRuntime {
     });
 
     this.ipc.on('control', (ctrl) => {
+      if (
+        (ctrl.activationMode === 'ptt' || ctrl.activationMode === 'vad') &&
+        ctrl.activationMode !== this.audioEngine.getActivationMode()
+      ) {
+        this.audioEngine.setActivationConfig({ mode: ctrl.activationMode });
+        this.config.onLog?.(`Activation mode -> ${ctrl.activationMode}`);
+      }
       this.controlState = {
         pttActive: ctrl.pttActive,
         whispering: ctrl.whispering,

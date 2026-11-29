@@ -6,10 +6,14 @@ use crate::ipc::{
 use std::collections::{HashMap, VecDeque};
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.1.2";
+pub const MOD_VERSION: &str = "0.1.3";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
-pub const KEY_PTT: (&str, &str, &str) = ("push_to_talk", "key.hzn_voice.push_to_talk", "key.mouse.4");
+pub const KEY_PTT: (&str, &str, &str) = (
+    "push_to_talk",
+    "key.hzn_voice.push_to_talk",
+    "key.keyboard.caps.lock",
+);
 pub const KEY_WHISPER: (&str, &str, &str) = ("whisper", "key.hzn_voice.whisper", "key.mouse.5");
 pub const KEY_MUTE: (&str, &str, &str) = ("mute", "key.hzn_voice.mute", "key.keyboard.m");
 pub const KEY_DEAFEN: (&str, &str, &str) = ("deafen", "key.hzn_voice.deafen", "key.keyboard.n");
@@ -34,6 +38,7 @@ impl IpcMode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuAction {
     ToggleMute,
+    ToggleActivationMode,
     ToggleDeafen,
     ToggleEnabled,
     ToggleMicTest,
@@ -64,6 +69,8 @@ pub struct VoiceState {
     pub ptt_latched: bool,
     pub prev_ptt_down: bool,
     pub whispering: bool,
+    pub activation_override: Option<String>,
+    pub activation_setting_choice: usize,
 
     pub proxy_in_band_seen: bool,
     pub file_ipc_peer_seen: bool,
@@ -86,8 +93,9 @@ pub struct VoiceState {
     pub group_type_idx: usize,
     pub close_menu_requested: bool,
     pub menu_regions: Vec<ClickRegion>,
-    pub last_control_sent: Option<(bool, bool, bool, bool, bool, bool)>,
+    pub last_control_sent: Option<(bool, bool, bool, bool, bool, bool, Option<String>)>,
     pub last_spatial_key: Option<(i32, i32, i32, i32, usize)>,
+    pub last_svc_payload: Option<(String, String)>,
     pub last_notice: Option<String>,
 }
 
@@ -105,6 +113,8 @@ impl Default for VoiceState {
             ptt_latched: false,
             prev_ptt_down: false,
             whispering: false,
+            activation_override: None,
+            activation_setting_choice: 0,
             proxy_in_band_seen: false,
             file_ipc_peer_seen: false,
             last_inbox_seq: 0,
@@ -126,6 +136,7 @@ impl Default for VoiceState {
             menu_regions: Vec::new(),
             last_control_sent: None,
             last_spatial_key: None,
+            last_svc_payload: None,
             last_notice: None,
         }
     }
@@ -138,14 +149,24 @@ impl VoiceState {
         s
     }
 
+    pub fn effective_activation_mode(&self) -> &str {
+        self.activation_override
+            .as_deref()
+            .or(self.companion_status.activation_mode.as_deref())
+            .unwrap_or("vad")
+    }
+
     pub fn push_ipc(&mut self, msg: ModToCompanionMessage) {
         match &msg {
             ModToCompanionMessage::Spatial { .. } => {
+                // Spatial updates run exclusively over zero-fsync in-band proxy IPC.
                 self.pending_proxy_ipc
                     .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
-                self.outbox_ring
-                    .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
-                self.outbox_dirty = true;
+                self.pending_proxy_ipc.push(msg);
+                while self.pending_proxy_ipc.len() > 32 {
+                    self.pending_proxy_ipc.remove(0);
+                }
+                return;
             }
             ModToCompanionMessage::Control { .. } => {
                 self.pending_proxy_ipc
@@ -154,6 +175,12 @@ impl VoiceState {
                     .retain(|m| !matches!(m, ModToCompanionMessage::Control { .. }));
                 self.outbox_dirty = true;
                 self.outbox_urgent_dirty = true;
+            }
+            ModToCompanionMessage::SvcServerPayload { channel, .. } => {
+                self.outbox_dirty = true;
+                if channel == "minecraft:register" || channel == "voicechat:secret" {
+                    self.outbox_urgent_dirty = true;
+                }
             }
             _ => {
                 self.outbox_dirty = true;
@@ -168,6 +195,24 @@ impl VoiceState {
         while self.outbox_ring.len() > 32 {
             self.outbox_ring.pop_front();
         }
+    }
+
+    pub fn push_svc_server_payload(&mut self, channel: String, data_base64: String) {
+        if self
+            .last_svc_payload
+            .as_ref()
+            .is_some_and(|(c, d)| c == &channel && d == &data_base64)
+        {
+            return;
+        }
+        self.last_svc_payload = Some((channel.clone(), data_base64.clone()));
+        let seq = self.next_seq();
+        self.push_ipc(ModToCompanionMessage::SvcServerPayload {
+            v: IPC_VERSION,
+            seq,
+            channel,
+            data_base64,
+        });
     }
 
     pub fn should_queue_spatial(
@@ -221,9 +266,10 @@ impl VoiceState {
             self.deafened,
             !self.enabled,
             self.mic_test,
+            self.activation_override.clone(),
         );
-        if self.last_control_sent != Some(current) {
-            self.last_control_sent = Some(current);
+        if self.last_control_sent != Some(current.clone()) {
+            self.last_control_sent = Some(current.clone());
             let seq = self.next_seq();
             self.push_ipc(ModToCompanionMessage::Control {
                 v: IPC_VERSION,
@@ -234,6 +280,7 @@ impl VoiceState {
                 deafened: current.3,
                 disabled: current.4,
                 mic_test: current.5,
+                activation_mode: current.6,
             });
         }
     }
@@ -283,6 +330,14 @@ impl VoiceState {
 
         match action {
             MenuAction::ToggleMute => self.muted = !self.muted,
+            MenuAction::ToggleActivationMode => {
+                let next = if self.effective_activation_mode() == "vad" {
+                    "ptt"
+                } else {
+                    "vad"
+                };
+                self.activation_override = Some(next.to_owned());
+            }
             MenuAction::ToggleDeafen => self.deafened = !self.deafened,
             MenuAction::ToggleEnabled => self.enabled = !self.enabled,
             MenuAction::ToggleMicTest => self.mic_test = !self.mic_test,
@@ -350,6 +405,7 @@ impl VoiceState {
         self.companion_status = CompanionStatusMessage::default();
         self.last_control_sent = None;
         self.last_spatial_key = None;
+        self.last_svc_payload = None;
         self.outbox_dirty = false;
         self.outbox_urgent_dirty = false;
         self.pending_proxy_ipc.clear();
@@ -425,9 +481,43 @@ mod tests {
             "minecraft:overworld".to_owned(),
             vec![],
         );
-        assert_eq!(st.outbox_ring.len(), 1);
+        assert!(st.outbox_ring.is_empty());
         assert_eq!(st.pending_proxy_ipc.len(), 1);
+        assert!(!st.outbox_dirty);
+        assert!(!st.outbox_urgent_dirty);
+    }
+
+    #[test]
+    fn svc_payload_deduplicates_and_separates_urgent_handshake() {
+        let mut st = VoiceState::default();
+        st.push_svc_server_payload("voicechat:state".to_owned(), "AAA=".to_owned());
+        st.push_svc_server_payload("voicechat:state".to_owned(), "AAA=".to_owned());
+        assert_eq!(st.outbox_ring.len(), 1);
         assert!(st.outbox_dirty);
         assert!(!st.outbox_urgent_dirty);
+
+        st.push_svc_server_payload("voicechat:secret".to_owned(), "BBB=".to_owned());
+        assert_eq!(st.outbox_ring.len(), 2);
+        assert!(st.outbox_urgent_dirty);
+    }
+
+    #[test]
+    fn menu_toggles_activation_mode_and_queues_control() {
+        let mut st = VoiceState::default();
+        assert_eq!(st.effective_activation_mode(), "vad");
+        st.menu_regions.push(ClickRegion {
+            rect: [0.0, 0.0, 40.0, 20.0],
+            action: MenuAction::ToggleActivationMode,
+        });
+        assert!(st.handle_menu_click([10.0, 10.0]));
+        assert_eq!(st.effective_activation_mode(), "ptt");
+        match st.outbox_ring.back().unwrap() {
+            ModToCompanionMessage::Control {
+                activation_mode, ..
+            } => assert_eq!(activation_mode.as_deref(), Some("ptt")),
+            other => panic!("expected Control message, got {other:?}"),
+        }
+        assert!(st.handle_menu_click([10.0, 10.0]));
+        assert_eq!(st.effective_activation_mode(), "vad");
     }
 }

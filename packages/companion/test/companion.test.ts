@@ -160,7 +160,7 @@ test('CompanionRuntime integrates MC Proxy + SVC v21 + AudioEngine + In-band IPC
 
   const client = net.createConnection({ host: '127.0.0.1', port: proxyPort });
   const cFramer = new McPacketFramer();
-  const statusMessages: Array<{ connected: boolean; protocol: string }> = [];
+  const statusMessages: Array<{ connected: boolean; protocol: string; activationMode?: string }> = [];
   client.on('data', (chunk) => {
     cFramer.append(chunk);
     let f;
@@ -234,6 +234,41 @@ test('CompanionRuntime integrates MC Proxy + SVC v21 + AudioEngine + In-band IPC
     assert.ok(
       statusMessages.some((s) => s.connected && s.protocol === 'svc'),
       'Expected in-band status reporting SVC connected',
+    );
+
+    // Switch dynamically to VAD via Control message and verify transmission without PTT held
+    const countBeforeVad = receivedMicPackets.length;
+    const vadCtrlJson = JSON.stringify({
+      type: 'control',
+      v: IPC_VERSION,
+      seq: 2,
+      pttActive: false,
+      whispering: false,
+      muted: false,
+      deafened: false,
+      disabled: false,
+      micTest: false,
+      activationMode: 'vad',
+    });
+    client.write(
+      encodeMcPacket(
+        PROTOCOL_777_IDS.play.c2s.customPayload,
+        new ByteWriter().writeString(HZN_IPC_CHANNEL).writeBytes(Buffer.from(vadCtrlJson)).toBuffer(),
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    (runtime.backend as HeadlessLoopbackBackend).injectCaptureFrame(sineFrame(520));
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.ok(
+      receivedMicPackets.length > countBeforeVad,
+      'Expected VAD mode switched via IPC Control to transmit without PTT held',
+    );
+    assert.ok(
+      statusMessages.some(
+        (s) => s.connected && s.protocol === 'svc' && s.activationMode === 'vad',
+      ),
+      'Expected status snapshot to report activationMode=vad',
     );
   } finally {
     client.destroy();

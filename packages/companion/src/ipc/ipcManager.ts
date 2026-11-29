@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import {
   IPC_VERSION,
+  type ActivationModeKind,
   type CompanionNoticeMessage,
   type CompanionStatusMessage,
   type ModGroupActionMessage,
@@ -20,6 +21,7 @@ export interface IpcManagerEvents {
       deafened: boolean;
       disabled: boolean;
       micTest: boolean;
+      activationMode?: ActivationModeKind;
     },
   ];
   spatial: [
