@@ -1,6 +1,6 @@
 {
   "name": "hzn-voice",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Companion-based dual-protocol voice chat system for Horizon Rust",
   "license": "MIT",
@@ -14,7 +14,7 @@
     "packages/voice-server"
   ],
   "scripts": {
-    "lint": "eslint packages/protocol-common/src packages/protocol-common/test packages/companion/src packages/companion/test packages/voice-server/src packages/voice-server/test",
+    "lint": "eslint --max-warnings=0 packages/protocol-common/src packages/protocol-common/test packages/companion/src packages/companion/test packages/voice-server/src packages/voice-server/test",
     "typecheck": "tsc -b packages/protocol-common packages/companion packages/voice-server && tsc -p packages/protocol-common/tsconfig.test.json --noEmit && tsc -p packages/companion/tsconfig.test.json --noEmit && tsc -p packages/voice-server/tsconfig.test.json --noEmit",
     "build": "tsc -b packages/protocol-common packages/companion packages/voice-server",
     "build:tests": "tsc -p packages/protocol-common/tsconfig.test.json && tsc -p packages/companion/tsconfig.test.json && tsc -p packages/voice-server/tsconfig.test.json",

@@ -6,7 +6,7 @@ use crate::ipc::{
 use std::collections::{HashMap, VecDeque};
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.1.3";
+pub const MOD_VERSION: &str = "0.1.4";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = (
@@ -159,14 +159,11 @@ impl VoiceState {
     pub fn push_ipc(&mut self, msg: ModToCompanionMessage) {
         match &msg {
             ModToCompanionMessage::Spatial { .. } => {
-                // Spatial updates run exclusively over zero-fsync in-band proxy IPC.
                 self.pending_proxy_ipc
                     .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
-                self.pending_proxy_ipc.push(msg);
-                while self.pending_proxy_ipc.len() > 32 {
-                    self.pending_proxy_ipc.remove(0);
-                }
-                return;
+                self.outbox_ring
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
+                self.outbox_dirty = true;
             }
             ModToCompanionMessage::Control { .. } => {
                 self.pending_proxy_ipc
@@ -481,9 +478,10 @@ mod tests {
             "minecraft:overworld".to_owned(),
             vec![],
         );
-        assert!(st.outbox_ring.is_empty());
+        assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.outbox_ring.back().unwrap().seq(), 2);
         assert_eq!(st.pending_proxy_ipc.len(), 1);
-        assert!(!st.outbox_dirty);
+        assert!(st.outbox_dirty);
         assert!(!st.outbox_urgent_dirty);
     }
 

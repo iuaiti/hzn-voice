@@ -11,7 +11,7 @@ export * from './ipc/index.js';
 export * from './hzn/index.js';
 export * from './companionRuntime.js';
 
-const VERSION = '0.1.3';
+const VERSION = '0.1.4';
 
 function parseArg(name: string): string | undefined {
   const prefix = `--${name}=`;
@@ -132,7 +132,7 @@ if (isEntrypoint) {
     .start()
     .then(({ proxyPort }) => {
       console.log(
-        `[hzn-voice] Companion v${VERSION} ready (audio=${runtime.backend.kind}, protocol=${protocol}, activation=${activationMode}, ipcDir=${runtime.ipc.getFileIpcDir()})`,
+        `[hzn-voice] Companion v${VERSION} ready (audio=${runtime.backend.kind}, protocol=${protocol}, activation=${activationMode}, ipcDir=${runtime.ipc.getFileIpcDir()}, outbox=${runtime.ipc.getFileOutboxPath()})`,
       );
       if (proxyPort !== undefined) {
         console.log(

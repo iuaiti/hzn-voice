@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const IPC_VERSION: u32 = 1;
 pub const IPC_PLUGIN_CHANNEL: &str = "hzn_voice:ipc";
-pub const IPC_OUTBOX_FILE: &str = "ipc/mod_to_companion.json";
+pub const IPC_OUTBOX_SETTING_KEY: &str = "ipc_outbox";
+pub const IPC_OUTBOX_MAX_BYTES: usize = 48 * 1024;
 pub const IPC_INBOX_FILE: &str = "ipc/companion_to_mod.json";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -215,6 +216,26 @@ pub struct ModIpcOutboxFile {
     pub messages: Vec<ModToCompanionMessage>,
 }
 
+pub fn encode_outbox_bounded(
+    updated_at_ms: u64,
+    messages: &[ModToCompanionMessage],
+) -> Option<String> {
+    for start in 0..messages.len() {
+        let outbox = ModIpcOutboxFile {
+            v: IPC_VERSION,
+            updated_at_ms,
+            messages: messages[start..].to_vec(),
+        };
+        let Ok(json) = serde_json::to_string(&outbox) else {
+            continue;
+        };
+        if json.len() <= IPC_OUTBOX_MAX_BYTES {
+            return Some(json);
+        }
+    }
+    None
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionIpcInboxFile {
@@ -285,5 +306,40 @@ mod tests {
         assert_eq!(parsed.status.protocol, "svc");
         assert_eq!(parsed.status.svc_compat_version, Some(21));
         assert_eq!(parsed.status.talking_uuids.len(), 1);
+    }
+
+    #[test]
+    fn encode_outbox_bounded_drops_oldest_when_over_limit() {
+        let big_payload = "A".repeat(30 * 1024);
+        let msgs = vec![
+            ModToCompanionMessage::SvcServerPayload {
+                v: IPC_VERSION,
+                seq: 1,
+                channel: "voicechat:states".to_owned(),
+                data_base64: big_payload.clone(),
+            },
+            ModToCompanionMessage::SvcServerPayload {
+                v: IPC_VERSION,
+                seq: 2,
+                channel: "voicechat:secret".to_owned(),
+                data_base64: big_payload,
+            },
+            ModToCompanionMessage::Control {
+                v: IPC_VERSION,
+                seq: 3,
+                ptt_active: false,
+                whispering: false,
+                muted: true,
+                deafened: false,
+                disabled: false,
+                mic_test: false,
+                activation_mode: Some("vad".to_owned()),
+            },
+        ];
+        let encoded = encode_outbox_bounded(1234, &msgs).unwrap();
+        assert!(encoded.len() <= IPC_OUTBOX_MAX_BYTES);
+        assert!(!encoded.contains("\"seq\":1"));
+        assert!(encoded.contains("\"seq\":2"));
+        assert!(encoded.contains("\"seq\":3"));
     }
 }

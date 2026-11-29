@@ -83,13 +83,23 @@ jobs:
 
       - name: Run pure-Rust unit tests (mod-wasm)
         run: |
-          cargo +${RUST_VERSION} test --manifest-path .horizon-upstream/.mod-build/Cargo.toml --lib
+          set -o pipefail
+          cargo +${RUST_VERSION} test --manifest-path .horizon-upstream/.mod-build/Cargo.toml --lib 2>&1 | tee mod-test.log
+          if grep -Fq 'warning: `hzn-voice-wasm`' mod-test.log; then
+            echo "::error::Compiler warnings detected in mod-wasm tests"
+            exit 1
+          fi
 
       - name: Build WebAssembly .hmod via cargo horizon-mod build --wasm
         run: |
+          set -o pipefail
           export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
           cd .horizon-upstream/.mod-build
-          cargo horizon-mod build --wasm
+          cargo horizon-mod build --wasm 2>&1 | tee ../../mod-build.log
+          if grep -Fq 'warning: `hzn-voice-wasm`' ../../mod-build.log; then
+            echo "::error::Compiler warnings detected in mod-wasm build"
+            exit 1
+          fi
 
       - name: Validate .hmod package via cargo horizon-mod check
         run: |

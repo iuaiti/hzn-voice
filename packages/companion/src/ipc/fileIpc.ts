@@ -31,22 +31,43 @@ export function resolveDefaultHorizonDirs(): string[] {
   return [...new Set(dirs)];
 }
 
-export function resolveIpcFolder(horizonGameDir?: string): string {
+export function resolveHorizonBaseDir(horizonGameDir?: string): string {
   const candidates = horizonGameDir ? [horizonGameDir] : resolveDefaultHorizonDirs();
-  const chosenBase =
-    candidates.find((d) => fs.existsSync(d)) ?? candidates[0] ?? path.join(os.homedir(), '.horizon');
-  return path.join(chosenBase, 'horizon-mod-data', 'hzn_voice', 'ipc');
+  return (
+    candidates.find((d) => fs.existsSync(d)) ??
+    candidates[0] ??
+    path.join(os.homedir(), '.horizon')
+  );
+}
+
+export function resolveIpcFolder(horizonGameDir?: string): string {
+  return path.join(resolveHorizonBaseDir(horizonGameDir), 'horizon-mod-data', 'hzn_voice', 'ipc');
+}
+
+export function resolveSettingsOutboxPath(horizonGameDir?: string): string {
+  return path.join(
+    resolveHorizonBaseDir(horizonGameDir),
+    'horizon-mods',
+    '.horizon-mod-data',
+    'hzn_voice',
+    'ipc_outbox',
+  );
 }
 
 /**
- * Atomic JSON file IPC transport backed by Horizon's `Host::data_files()` directory
- * (`<game_dir>/horizon-mod-data/hzn_voice/ipc/`). Used seamlessly on online-mode servers
- * where the proxy operates in raw passthrough mode.
+ * Atomic JSON file IPC transport:
+ * - Mod -> Companion reads Horizon's zero-fsync `Host::set_setting` slot
+ *   (`<game_dir>/horizon-mods/.horizon-mod-data/hzn_voice/ipc_outbox`), falling back to
+ *   the legacy `mod_to_companion.json` outbox when present.
+ * - Companion -> Mod writes `<game_dir>/horizon-mod-data/hzn_voice/ipc/companion_to_mod.json`
+ *   atomically for `Host::data_files().stat()`/`read()`.
  */
 export class FileIpcBridge {
   private readonly ipcDir: string;
-  private readonly outboxPath: string;
+  private readonly primaryOutboxPath: string;
+  private readonly legacyOutboxPath: string;
   private readonly inboxPath: string;
+  private activeOutboxPath: string | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastSeenSeq = 0;
   private lastOutboxUpdatedAtMs = 0;
@@ -62,12 +83,17 @@ export class FileIpcBridge {
     private readonly onMessages: (messages: ModToCompanionMessage[]) => void,
   ) {
     this.ipcDir = resolveIpcFolder(horizonGameDir);
-    this.outboxPath = path.join(this.ipcDir, 'mod_to_companion.json');
+    this.primaryOutboxPath = resolveSettingsOutboxPath(horizonGameDir);
+    this.legacyOutboxPath = path.join(this.ipcDir, 'mod_to_companion.json');
     this.inboxPath = path.join(this.ipcDir, 'companion_to_mod.json');
   }
 
   getIpcDirectory(): string {
     return this.ipcDir;
+  }
+
+  getOutboxPath(): string {
+    return this.primaryOutboxPath;
   }
 
   start(pollIntervalMs = 50): void {
@@ -87,41 +113,62 @@ export class FileIpcBridge {
   }
 
   pollOnce(): void {
-    if (!fs.existsSync(this.outboxPath)) {
+    const candidates: Array<{ path: string; priority: number; mtimeMs: number }> = [];
+    for (const [idx, candidatePath] of [this.primaryOutboxPath, this.legacyOutboxPath].entries()) {
+      try {
+        const st = fs.statSync(candidatePath);
+        if (st.isFile()) {
+          candidates.push({ path: candidatePath, priority: idx, mtimeMs: st.mtimeMs });
+        }
+      } catch {
+        // Candidate file missing or inaccessible
+      }
+    }
+    if (candidates.length === 0) {
       return;
     }
-    try {
-      const raw = fs.readFileSync(this.outboxPath, 'utf8');
-      const parsed = JSON.parse(raw) as ModIpcOutboxFile;
-      if (!parsed || !Array.isArray(parsed.messages)) {
-        return;
-      }
-      if (parsed.messages.length > 0) {
-        let maxSeq = 0;
-        for (const m of parsed.messages) {
-          if (typeof m.seq === 'number' && m.seq > maxSeq) {
-            maxSeq = m.seq;
+    candidates.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.priority - b.priority));
+
+    for (const candidate of candidates) {
+      try {
+        const raw = fs.readFileSync(candidate.path, 'utf8');
+        const parsed = JSON.parse(raw) as ModIpcOutboxFile;
+        if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.messages)) {
+          continue;
+        }
+        if (this.activeOutboxPath && this.activeOutboxPath !== candidate.path) {
+          this.lastSeenSeq = 0;
+          this.lastOutboxUpdatedAtMs = 0;
+        }
+        this.activeOutboxPath = candidate.path;
+        if (parsed.messages.length > 0) {
+          let maxSeq = 0;
+          for (const m of parsed.messages) {
+            if (typeof m.seq === 'number' && m.seq > maxSeq) {
+              maxSeq = m.seq;
+            }
+          }
+          if (
+            maxSeq > 0 &&
+            maxSeq < this.lastSeenSeq &&
+            typeof parsed.updatedAtMs === 'number' &&
+            parsed.updatedAtMs !== this.lastOutboxUpdatedAtMs
+          ) {
+            this.lastSeenSeq = 0;
           }
         }
-        if (
-          maxSeq > 0 &&
-          maxSeq < this.lastSeenSeq &&
-          typeof parsed.updatedAtMs === 'number' &&
-          parsed.updatedAtMs !== this.lastOutboxUpdatedAtMs
-        ) {
-          this.lastSeenSeq = 0;
+        const fresh = parsed.messages.filter((m) => typeof m.seq === 'number' && m.seq > this.lastSeenSeq);
+        if (fresh.length > 0) {
+          this.lastSeenSeq = fresh[fresh.length - 1]!.seq;
+          if (typeof parsed.updatedAtMs === 'number') {
+            this.lastOutboxUpdatedAtMs = parsed.updatedAtMs;
+          }
+          this.onMessages(fresh);
         }
+        return;
+      } catch {
+        // Ignore transient partial/locked read or non-JSON scalar setting; try next candidate.
       }
-      const fresh = parsed.messages.filter((m) => typeof m.seq === 'number' && m.seq > this.lastSeenSeq);
-      if (fresh.length > 0) {
-        this.lastSeenSeq = fresh[fresh.length - 1]!.seq;
-        if (typeof parsed.updatedAtMs === 'number') {
-          this.lastOutboxUpdatedAtMs = parsed.updatedAtMs;
-        }
-        this.onMessages(fresh);
-      }
-    } catch {
-      // Ignore transient partial/locked read; atomic write on mod side minimizes this.
     }
   }
 

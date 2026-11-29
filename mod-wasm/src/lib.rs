@@ -12,9 +12,9 @@ mod packets;
 mod state;
 
 use ipc::{
-    CompanionIpcInboxFile, CompanionToModMessage, IPC_INBOX_FILE, IPC_OUTBOX_FILE,
-    IPC_PLUGIN_CHANNEL, IPC_VERSION, ListenerPoseDto, ModIpcOutboxFile, ModToCompanionMessage,
-    SpatialPlayerDto,
+    CompanionIpcInboxFile, CompanionToModMessage, IPC_INBOX_FILE, IPC_OUTBOX_SETTING_KEY,
+    IPC_PLUGIN_CHANNEL, IPC_VERSION, ListenerPoseDto, ModToCompanionMessage, SpatialPlayerDto,
+    encode_outbox_bounded,
 };
 use mod_api::{
     ClientHost, ClientPacketEvent, ClientPlayerLoggingOutEvent, ClientTickPostEvent, ConfigPath,
@@ -101,7 +101,7 @@ fn flush_proxy_ipc(host: &mut dyn ClientHost) {
 }
 
 fn maybe_write_file_outbox(host: &dyn ClientHost, force_disconnect: bool) {
-    let encoded: Option<Vec<u8>> = with_state(|st| {
+    let encoded: Option<String> = with_state(|st| {
         if st.ipc_mode == IpcMode::ProxyInBand || st.proxy_in_band_seen {
             return None;
         }
@@ -124,21 +124,15 @@ fn maybe_write_file_outbox(host: &dyn ClientHost, force_disconnect: bool) {
         {
             return None;
         }
-        let outbox = ModIpcOutboxFile {
-            v: IPC_VERSION,
-            updated_at_ms: host.millis(),
-            messages: st.outbox_ring.iter().cloned().collect(),
-        };
-        let bytes = serde_json::to_vec(&outbox).ok()?;
+        let messages: Vec<ModToCompanionMessage> = st.outbox_ring.iter().cloned().collect();
+        let json = encode_outbox_bounded(host.millis(), &messages)?;
         st.outbox_dirty = false;
         st.outbox_urgent_dirty = false;
         st.last_file_write_tick = st.tick_counter;
-        Some(bytes)
+        Some(json)
     });
-    if let Some(bytes) = encoded
-        && let Ok(path) = ConfigPath::new(IPC_OUTBOX_FILE)
-    {
-        let _ = host.data_files().write(&path, &bytes);
+    if let Some(json) = encoded {
+        host.set_setting(MOD_ID, IPC_OUTBOX_SETTING_KEY, &json);
     }
 }
 
@@ -323,6 +317,15 @@ impl Hooks for HznVoiceMod {
                 0,
             )
             .tooltip("hzn_voice.setting.activation_mode.tip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::choice(
+                IPC_OUTBOX_SETTING_KEY,
+                "hzn_voice.setting.ipc_outbox",
+                ["hzn_voice.setting.ipc_outbox.ready"],
+                0,
+            )
+            .tooltip("hzn_voice.setting.ipc_outbox.tip"),
         );
     }
 
@@ -512,9 +515,7 @@ impl Hooks for HznVoiceMod {
                 for (eid, uuid) in ent_map {
                     st.entity_to_uuid.insert(eid, uuid);
                 }
-                if (st.proxy_in_band_seen || st.ipc_mode == IpcMode::ProxyInBand)
-                    && let Some(cam) = &camera
-                {
+                if let Some(cam) = &camera {
                     let force_heartbeat = st.tick_counter % 40 == 0;
                     if st.should_queue_spatial(
                         cam.position[0],

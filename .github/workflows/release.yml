@@ -28,6 +28,8 @@ jobs:
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
+        env:
+          NODE_OPTIONS: --no-deprecation
         with:
           path: release-dist
           merge-multiple: true

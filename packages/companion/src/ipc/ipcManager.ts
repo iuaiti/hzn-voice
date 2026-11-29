@@ -87,6 +87,10 @@ export class IpcManager extends EventEmitter<IpcManagerEvents> {
     return this.fileBridge.getIpcDirectory();
   }
 
+  getFileOutboxPath(): string {
+    return this.fileBridge.getOutboxPath();
+  }
+
   isProxyInBandActive(): boolean {
     return this.proxyInBandActive && Boolean(this.proxy?.isInPlayUnencrypted());
   }

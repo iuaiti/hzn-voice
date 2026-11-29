@@ -16,5 +16,8 @@
   "hzn_voice.setting.ipc_mode": "Companion IPC Transport",
   "hzn_voice.setting.ipc_mode.tip": "Auto uses in-band proxy IPC when available and falls back to Horizon data files on online-mode servers.",
   "hzn_voice.setting.activation_mode": "Mic Activation Mode",
-  "hzn_voice.setting.activation_mode.tip": "Choose Voice (VAD) for automatic speech detection or Push-to-Talk (Caps Lock by default). Can also be toggled inside the Voice Menu (V)."
+  "hzn_voice.setting.activation_mode.tip": "Choose Voice (VAD) for automatic speech detection or Push-to-Talk (Caps Lock by default). Can also be toggled inside the Voice Menu (V).",
+  "hzn_voice.setting.ipc_outbox": "Companion Outbox",
+  "hzn_voice.setting.ipc_outbox.ready": "Ready",
+  "hzn_voice.setting.ipc_outbox.tip": "Internal zero-fsync IPC outbox slot used when communicating with the Companion without the local proxy."
 }
