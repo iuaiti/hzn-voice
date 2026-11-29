@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve Horizon revision
         id: hzn
@@ -34,7 +34,7 @@ jobs:
       - name: Clone rdbtCVS/horizon at pinned revision
         run: |
           rm -rf .horizon-upstream
-          git init .horizon-upstream
+          git init -b main .horizon-upstream
           git -C .horizon-upstream remote add origin "${HORIZON_REPO}"
           git -C .horizon-upstream fetch --depth 1 origin "${{ steps.hzn.outputs.ref }}"
           git -C .horizon-upstream checkout FETCH_HEAD
@@ -48,7 +48,7 @@ jobs:
           rustup override set "${RUST_VERSION}"
 
       - name: Cache Horizon cargo-horizon-mod & target artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .horizon-upstream/target
@@ -117,7 +117,7 @@ jobs:
           ls -lh dist-mod/
 
       - name: Upload .hmod build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hzn-voice-wasm-hmod
           path: dist-mod/

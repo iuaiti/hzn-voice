@@ -89,6 +89,7 @@ pub enum ModToCompanionMessage {
     Disconnect { v: u32, seq: u64 },
 }
 
+#[cfg(test)]
 impl ModToCompanionMessage {
     pub fn seq(&self) -> u64 {
         match self {
@@ -185,8 +186,10 @@ pub struct CompanionSvcClientPayloadMessage {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionNoticeMessage {
+    #[allow(dead_code)]
     #[serde(default)]
     pub seq: u64,
+    #[allow(dead_code)]
     #[serde(default)]
     pub level: String,
     pub text: String,
@@ -197,6 +200,7 @@ pub struct CompanionNoticeMessage {
 pub enum CompanionToModMessage {
     #[serde(rename = "status")]
     Status(CompanionStatusMessage),
+    #[allow(dead_code)]
     #[serde(rename = "svc_client_payload")]
     SvcClientPayload(CompanionSvcClientPayloadMessage),
     #[serde(rename = "notice")]
@@ -214,8 +218,10 @@ pub struct ModIpcOutboxFile {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionIpcInboxFile {
+    #[allow(dead_code)]
     #[serde(default)]
     pub v: u32,
+    #[allow(dead_code)]
     #[serde(default)]
     pub updated_at_ms: u64,
     pub status: CompanionStatusMessage,
