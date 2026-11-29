@@ -1,0 +1,18 @@
+{
+  "key.categories.hzn_voice": "Horizon Voice",
+  "key.hzn_voice.menu": "Open Voice Menu",
+  "key.hzn_voice.push_to_talk": "Push to Talk",
+  "key.hzn_voice.whisper": "Whisper",
+  "key.hzn_voice.mute": "Mute Microphone",
+  "key.hzn_voice.deafen": "Deafen Audio",
+  "hzn_voice.setting.enabled": "Enable Voice Chat",
+  "hzn_voice.setting.enabled.tip": "Enable or disable Horizon Voice audio and Companion sync.",
+  "hzn_voice.setting.ptt_toggle": "Toggle Push-to-Talk",
+  "hzn_voice.setting.ptt_toggle.tip": "When enabled, pressing PTT toggles microphone transmission instead of hold-to-talk.",
+  "hzn_voice.setting.hud_visible": "Show Voice HUD",
+  "hzn_voice.setting.hud_visible.tip": "Display the voice connection, microphone state, and active group panel on screen.",
+  "hzn_voice.setting.nametag_icons": "Show Player Name Tag Icons",
+  "hzn_voice.setting.nametag_icons.tip": "Draw speaking and muted indicators beside other players' name tags.",
+  "hzn_voice.setting.ipc_mode": "Companion IPC Transport",
+  "hzn_voice.setting.ipc_mode.tip": "Auto uses in-band proxy IPC when available and falls back to Horizon data files on online-mode servers."
+}

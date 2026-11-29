@@ -1,0 +1,328 @@
+//! Pure-Rust voice mod state, PTT toggle/hold latch, and menu interaction model.
+
+use crate::ipc::{
+    CompanionStatusMessage, IPC_VERSION, ListenerPoseDto, ModToCompanionMessage, SpatialPlayerDto,
+};
+use std::collections::{HashMap, VecDeque};
+
+pub const MOD_ID: &str = "hzn_voice";
+pub const MOD_VERSION: &str = "0.1.0";
+
+pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
+pub const KEY_PTT: (&str, &str, &str) = ("push_to_talk", "key.hzn_voice.push_to_talk", "key.mouse.4");
+pub const KEY_WHISPER: (&str, &str, &str) = ("whisper", "key.hzn_voice.whisper", "key.mouse.5");
+pub const KEY_MUTE: (&str, &str, &str) = ("mute", "key.hzn_voice.mute", "key.keyboard.m");
+pub const KEY_DEAFEN: (&str, &str, &str) = ("deafen", "key.hzn_voice.deafen", "key.keyboard.n");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcMode {
+    Auto = 0,
+    ProxyInBand = 1,
+    DataFiles = 2,
+}
+
+impl IpcMode {
+    pub fn from_choice(v: usize) -> Self {
+        match v {
+            1 => Self::ProxyInBand,
+            2 => Self::DataFiles,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MenuAction {
+    ToggleMute,
+    ToggleDeafen,
+    ToggleEnabled,
+    ToggleMicTest,
+    CycleGroupType,
+    CreateGroup,
+    JoinGroup(String),
+    LeaveGroup,
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClickRegion {
+    pub rect: [f32; 4],
+    pub action: MenuAction,
+}
+
+pub struct VoiceState {
+    pub enabled: bool,
+    pub ptt_toggle: bool,
+    pub hud_visible: bool,
+    pub nametag_icons: bool,
+    pub ipc_mode: IpcMode,
+
+    pub muted: bool,
+    pub deafened: bool,
+    pub mic_test: bool,
+
+    pub ptt_latched: bool,
+    pub prev_ptt_down: bool,
+    pub whispering: bool,
+
+    pub proxy_in_band_seen: bool,
+    pub last_inbox_seq: u64,
+    pub last_payload_seq: u64,
+    pub next_out_seq: u64,
+    pub tick_counter: u64,
+
+    pub companion_status: CompanionStatusMessage,
+    pub entity_to_uuid: HashMap<u32, String>,
+    pub outbox_ring: VecDeque<ModToCompanionMessage>,
+    pub pending_proxy_ipc: Vec<ModToCompanionMessage>,
+
+    pub group_name_input: String,
+    pub group_type_idx: usize,
+    pub close_menu_requested: bool,
+    pub menu_regions: Vec<ClickRegion>,
+    pub last_control_sent: Option<(bool, bool, bool, bool, bool, bool)>,
+    pub last_notice: Option<String>,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ptt_toggle: false,
+            hud_visible: true,
+            nametag_icons: true,
+            ipc_mode: IpcMode::Auto,
+            muted: false,
+            deafened: false,
+            mic_test: false,
+            ptt_latched: false,
+            prev_ptt_down: false,
+            whispering: false,
+            proxy_in_band_seen: false,
+            last_inbox_seq: 0,
+            last_payload_seq: 0,
+            next_out_seq: 1,
+            tick_counter: 0,
+            companion_status: CompanionStatusMessage::default(),
+            entity_to_uuid: HashMap::new(),
+            outbox_ring: VecDeque::with_capacity(64),
+            pending_proxy_ipc: Vec::new(),
+            group_name_input: "Horizon".to_owned(),
+            group_type_idx: 0,
+            close_menu_requested: false,
+            menu_regions: Vec::new(),
+            last_control_sent: None,
+            last_notice: None,
+        }
+    }
+}
+
+impl VoiceState {
+    pub fn next_seq(&mut self) -> u64 {
+        let s = self.next_out_seq;
+        self.next_out_seq += 1;
+        s
+    }
+
+    pub fn push_ipc(&mut self, msg: ModToCompanionMessage) {
+        self.pending_proxy_ipc.push(msg.clone());
+        if self.pending_proxy_ipc.len() > 64 {
+            self.pending_proxy_ipc.remove(0);
+        }
+        self.outbox_ring.push_back(msg);
+        while self.outbox_ring.len() > 64 {
+            self.outbox_ring.pop_front();
+        }
+    }
+
+    pub fn update_ptt(&mut self, down: bool, playing: bool) {
+        if !playing {
+            if !self.ptt_toggle {
+                self.ptt_latched = false;
+            }
+            self.prev_ptt_down = down;
+            self.whispering = false;
+            return;
+        }
+        if self.ptt_toggle {
+            if down && !self.prev_ptt_down {
+                self.ptt_latched = !self.ptt_latched;
+            }
+        } else {
+            self.ptt_latched = down;
+        }
+        self.prev_ptt_down = down;
+    }
+
+    pub fn maybe_queue_control(&mut self) {
+        let current = (
+            self.ptt_latched,
+            self.whispering,
+            self.muted,
+            self.deafened,
+            !self.enabled,
+            self.mic_test,
+        );
+        if self.last_control_sent != Some(current) {
+            self.last_control_sent = Some(current);
+            let seq = self.next_seq();
+            self.push_ipc(ModToCompanionMessage::Control {
+                v: IPC_VERSION,
+                seq,
+                ptt_active: current.0,
+                whispering: current.1,
+                muted: current.2,
+                deafened: current.3,
+                disabled: current.4,
+                mic_test: current.5,
+            });
+        }
+    }
+
+    pub fn queue_spatial(&mut self, listener: ListenerPoseDto, dimension: String, players: Vec<SpatialPlayerDto>) {
+        let seq = self.next_seq();
+        self.push_ipc(ModToCompanionMessage::Spatial {
+            v: IPC_VERSION,
+            seq,
+            listener,
+            dimension,
+            players,
+        });
+    }
+
+    pub fn selected_group_type_str(&self) -> &'static str {
+        match self.group_type_idx % 3 {
+            1 => "open",
+            2 => "isolated",
+            _ => "normal",
+        }
+    }
+
+    pub fn selected_group_type_label(&self) -> &'static str {
+        match self.group_type_idx % 3 {
+            1 => "Open",
+            2 => "Isolated",
+            _ => "Normal",
+        }
+    }
+
+    pub fn handle_menu_click(&mut self, mouse: [f32; 2]) -> bool {
+        let clicked = self
+            .menu_regions
+            .iter()
+            .find(|r| {
+                mouse[0] >= r.rect[0]
+                    && mouse[0] <= r.rect[0] + r.rect[2]
+                    && mouse[1] >= r.rect[1]
+                    && mouse[1] <= r.rect[1] + r.rect[3]
+            })
+            .map(|r| r.action.clone());
+
+        let Some(action) = clicked else {
+            return false;
+        };
+
+        match action {
+            MenuAction::ToggleMute => self.muted = !self.muted,
+            MenuAction::ToggleDeafen => self.deafened = !self.deafened,
+            MenuAction::ToggleEnabled => self.enabled = !self.enabled,
+            MenuAction::ToggleMicTest => self.mic_test = !self.mic_test,
+            MenuAction::CycleGroupType => self.group_type_idx = (self.group_type_idx + 1) % 3,
+            MenuAction::CreateGroup => {
+                let name = self.group_name_input.trim().to_owned();
+                if !name.is_empty() {
+                    let seq = self.next_seq();
+                    let gtype = self.selected_group_type_str().to_owned();
+                    self.push_ipc(ModToCompanionMessage::GroupAction {
+                        v: IPC_VERSION,
+                        seq,
+                        action: "create".to_owned(),
+                        name: Some(name),
+                        group_id: None,
+                        password: None,
+                        group_type: Some(gtype),
+                    });
+                }
+            }
+            MenuAction::JoinGroup(id) => {
+                let seq = self.next_seq();
+                self.push_ipc(ModToCompanionMessage::GroupAction {
+                    v: IPC_VERSION,
+                    seq,
+                    action: "join".to_owned(),
+                    name: None,
+                    group_id: Some(id),
+                    password: None,
+                    group_type: None,
+                });
+            }
+            MenuAction::LeaveGroup => {
+                let seq = self.next_seq();
+                self.push_ipc(ModToCompanionMessage::GroupAction {
+                    v: IPC_VERSION,
+                    seq,
+                    action: "leave".to_owned(),
+                    name: None,
+                    group_id: None,
+                    password: None,
+                    group_type: None,
+                });
+            }
+            MenuAction::Close => self.close_menu_requested = true,
+        }
+        self.maybe_queue_control();
+        true
+    }
+
+    pub fn is_talking(&self, uuid: &str) -> bool {
+        self.companion_status
+            .talking_uuids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(uuid))
+    }
+
+    pub fn reset_session(&mut self) {
+        self.proxy_in_band_seen = false;
+        self.ptt_latched = false;
+        self.prev_ptt_down = false;
+        self.whispering = false;
+        self.mic_test = false;
+        self.entity_to_uuid.clear();
+        self.companion_status = CompanionStatusMessage::default();
+        self.last_control_sent = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ptt_hold_and_toggle_behave_correctly() {
+        let mut st = VoiceState::default();
+        st.update_ptt(true, true);
+        assert!(st.ptt_latched);
+        st.update_ptt(false, true);
+        assert!(!st.ptt_latched);
+
+        st.ptt_toggle = true;
+        st.update_ptt(true, true);
+        assert!(st.ptt_latched);
+        st.update_ptt(false, true);
+        assert!(st.ptt_latched);
+        st.update_ptt(true, true);
+        assert!(!st.ptt_latched);
+    }
+
+    #[test]
+    fn control_deduplicates_unchanged_state() {
+        let mut st = VoiceState::default();
+        st.maybe_queue_control();
+        assert_eq!(st.outbox_ring.len(), 1);
+        st.maybe_queue_control();
+        assert_eq!(st.outbox_ring.len(), 1);
+        st.muted = true;
+        st.maybe_queue_control();
+        assert_eq!(st.outbox_ring.len(), 2);
+    }
+}

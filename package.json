@@ -1,0 +1,32 @@
+{
+  "name": "hzn-voice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Companion-based dual-protocol voice chat system for Horizon Rust",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/protocol-common",
+    "packages/companion",
+    "packages/voice-server"
+  ],
+  "scripts": {
+    "lint": "eslint packages/*/src packages/*/test",
+    "typecheck": "tsc -b packages/protocol-common packages/companion packages/voice-server && tsc -p packages/protocol-common/tsconfig.test.json --noEmit && tsc -p packages/companion/tsconfig.test.json --noEmit && tsc -p packages/voice-server/tsconfig.test.json --noEmit",
+    "build": "tsc -b packages/protocol-common packages/companion packages/voice-server",
+    "build:tests": "tsc -p packages/protocol-common/tsconfig.test.json && tsc -p packages/companion/tsconfig.test.json && tsc -p packages/voice-server/tsconfig.test.json",
+    "test": "npm run build && npm run build:tests && node --test packages/*/dist-test/test/*.test.js",
+    "bundle:companion": "node packages/companion/scripts/bundle.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.0",
+    "eslint": "^10.16.0",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

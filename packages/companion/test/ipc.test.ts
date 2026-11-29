@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { IPC_VERSION, type ModToCompanionMessage } from '@hzn-voice/protocol-common';
+import { FileIpcBridge, IpcManager } from '../src/ipc/index.js';
+
+test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots atomically', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hzn-voice-ipc-'));
+  try {
+    const received: ModToCompanionMessage[] = [];
+    const bridge = new FileIpcBridge(tmpDir, (msgs) => received.push(...msgs));
+    const ipcDir = bridge.getIpcDirectory();
+    fs.mkdirSync(ipcDir, { recursive: true });
+
+    // Simulate HMod writing atomic outbox file
+    const outboxPath = path.join(ipcDir, 'mod_to_companion.json');
+    fs.writeFileSync(
+      outboxPath,
+      JSON.stringify({
+        v: IPC_VERSION,
+        updatedAtMs: Date.now(),
+        messages: [
+          {
+            type: 'hello',
+            v: IPC_VERSION,
+            seq: 1,
+            modVersion: '0.1.0',
+            transport: 'files',
+          },
+          {
+            type: 'svc_server_payload',
+            v: IPC_VERSION,
+            seq: 2,
+            channel: 'voicechat:secret',
+            dataBase64: Buffer.from([1, 2, 3]).toString('base64'),
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    bridge.pollOnce();
+    assert.equal(received.length, 2);
+    assert.equal(received[0]!.type, 'hello');
+    assert.equal(received[1]!.type, 'svc_server_payload');
+
+    // Polling again with unchanged seq produces zero duplicate events
+    bridge.pollOnce();
+    assert.equal(received.length, 2);
+
+    // Companion writes status + outgoing relay payload to inbox
+    bridge.queueOutgoingPayload('voicechat:request_secret', Buffer.from([0, 0, 0, 21]));
+    bridge.writeInboxSnapshot({
+      type: 'status',
+      v: IPC_VERSION,
+      seq: 1,
+      connected: true,
+      protocol: 'svc',
+      svcCompatVersion: 21,
+      muted: false,
+      deafened: false,
+      disabled: false,
+      transmitting: false,
+      whispering: false,
+      micLevelDb: -127,
+      talkingUuids: [],
+      players: [],
+      groups: [],
+    });
+
+    const inboxRaw = fs.readFileSync(path.join(ipcDir, 'companion_to_mod.json'), 'utf8');
+    const inbox = JSON.parse(inboxRaw);
+    assert.equal(inbox.status.connected, true);
+    assert.equal(inbox.outgoingPayloads.length, 1);
+    assert.equal(inbox.outgoingPayloads[0].channel, 'voicechat:request_secret');
+
+    const mgr = new IpcManager(null, tmpDir);
+    assert.equal(mgr.isProxyInBandActive(), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build-companion:
+    needs: [ci]
+    uses: ./.github/workflows/build-companion.yml
+
+  build-mod:
+    needs: [ci]
+    uses: ./.github/workflows/build-mod.yml
+
+  publish-release:
+    name: Create Release Archives, Checksums & GitHub Release
+    needs: [ci, build-companion, build-mod]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-dist
+          rm -f SHA256SUMS*.txt
+          sha256sum *.tar.gz *.zip *.hmod | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-dist/*.tar.gz
+            release-dist/*.zip
+            release-dist/*.hmod
+            release-dist/SHA256SUMS.txt

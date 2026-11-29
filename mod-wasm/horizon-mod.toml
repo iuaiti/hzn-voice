@@ -1,0 +1,9 @@
+id = "hzn_voice"
+name = "Horizon Voice"
+version = "0.1.0"
+description = "Companion-based dual-protocol voice chat HUD, PTT, mute, and state sync for Horizon WASM."
+authors = ["iuaiti"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]

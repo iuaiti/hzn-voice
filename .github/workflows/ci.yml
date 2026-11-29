@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_call:
+
+jobs:
+  node-ci:
+    name: Node.js Lint, Typecheck & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint TypeScript
+        run: npm run lint
+
+      - name: Typecheck TypeScript workspaces
+        run: npm run typecheck
+
+      - name: Run unit and integration tests
+        run: npm test
+
+  rust-audio-ci:
+    name: Rust Audio I/O Fmt, Clippy & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ALSA development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/audio-io
+
+      - name: Check formatting
+        working-directory: packages/audio-io
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        working-directory: packages/audio-io
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        working-directory: packages/audio-io
+        run: cargo test --all-targets

@@ -1,0 +1,30 @@
+{
+  "name": "@hzn-voice/companion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./hzn": {
+      "types": "./dist/hzn/index.d.ts",
+      "default": "./dist/hzn/index.js"
+    },
+    "./hzn-protocol": {
+      "types": "./dist/hzn/protocol.d.ts",
+      "default": "./dist/hzn/protocol.js"
+    }
+  },
+  "bin": {
+    "hzn-voice": "./dist/index.js"
+  },
+  "dependencies": {
+    "@hzn-voice/protocol-common": "0.1.0",
+    "opusscript": "^0.1.1"
+  }
+}
