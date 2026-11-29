@@ -60,8 +60,8 @@ pub fn i16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
 
 pub fn le_bytes_to_i16_vec(bytes: &[u8]) -> Vec<i16> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
-        out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    for &[lo, hi] in bytes.as_chunks::<2>().0 {
+        out.push(i16::from_le_bytes([lo, hi]));
     }
     out
 }

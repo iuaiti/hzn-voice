@@ -44,10 +44,12 @@ async function runMockSvcServerTest(compatVersion: 21 | 20): Promise<void> {
   const serverReceivedAudio: Buffer[] = [];
 
   const udpServer = dgram.createSocket('udp4');
-  let clientEndpoint: { address: string; port: number } | null = null;
+  const clientEndpointRef: { current: { address: string; port: number } | null } = {
+    current: null,
+  };
 
   udpServer.on('message', (raw, rinfo) => {
-    clientEndpoint = { address: rinfo.address, port: rinfo.port };
+    clientEndpointRef.current = { address: rinfo.address, port: rinfo.port };
     const hdr = decodeClientUdpDatagramHeader(raw);
     assert.ok(hdr);
     assert.equal(hdr.headerIdUuid, connectionId);
@@ -153,7 +155,8 @@ async function runMockSvcServerTest(compatVersion: 21 | 20): Promise<void> {
       receivedFrames.push({ kind: f.kind, senderUuid: f.senderUuid, opusData: f.opusData }),
     );
     const otherPlayer = '99999999-8888-4777-8666-555555555555';
-    assert.ok(clientEndpoint);
+    const endpoint = clientEndpointRef.current;
+    assert.ok(endpoint);
     udpServer.send(
       encodeServerUdpDatagram(
         secret,
@@ -169,8 +172,8 @@ async function runMockSvcServerTest(compatVersion: 21 | 20): Promise<void> {
         compatVersion,
         'gcm',
       ),
-      clientEndpoint.port,
-      clientEndpoint.address,
+      endpoint.port,
+      endpoint.address,
     );
     udpServer.send(
       encodeServerUdpDatagram(
@@ -185,8 +188,8 @@ async function runMockSvcServerTest(compatVersion: 21 | 20): Promise<void> {
         compatVersion,
         'gcm',
       ),
-      clientEndpoint.port,
-      clientEndpoint.address,
+      endpoint.port,
+      endpoint.address,
     );
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(receivedFrames.length, 2);

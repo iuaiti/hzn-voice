@@ -38,7 +38,7 @@ test('OpusEncoderWrapper and OpusDecoderWrapper round-trip 48kHz mono 20ms sine 
   const decoder = new OpusDecoderWrapper();
   try {
     // Feed 3 frames so Opus encoder/decoder warms up filter state
-    let lastDecoded = new Int16Array(FRAME_SAMPLES);
+    let lastDecoded: Int16Array = new Int16Array(FRAME_SAMPLES);
     for (let f = 0; f < 3; f++) {
       const pcm = generateSineFrame(440, 14000, f * FRAME_SAMPLES);
       const opus = encoder.encode(pcm);
