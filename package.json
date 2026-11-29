@@ -1,6 +1,6 @@
 {
   "name": "hzn-voice",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Companion-based dual-protocol voice chat system for Horizon Rust",
   "license": "MIT",

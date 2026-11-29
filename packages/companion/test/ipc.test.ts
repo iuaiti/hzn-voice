@@ -26,7 +26,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.0',
+            modVersion: '0.1.1',
             transport: 'files',
           },
           {
@@ -75,6 +75,29 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
     assert.equal(inbox.status.connected, true);
     assert.equal(inbox.outgoingPayloads.length, 1);
     assert.equal(inbox.outgoingPayloads[0].channel, 'voicechat:request_secret');
+
+    // Second consecutive snapshot retains recent outgoingPayloads for slower-polling mod readers
+    bridge.writeInboxSnapshot({
+      type: 'status',
+      v: IPC_VERSION,
+      seq: 2,
+      connected: true,
+      protocol: 'svc',
+      svcCompatVersion: 21,
+      muted: false,
+      deafened: false,
+      disabled: false,
+      transmitting: false,
+      whispering: false,
+      micLevelDb: -127,
+      talkingUuids: [],
+      players: [],
+      groups: [],
+    });
+    const inboxRaw2 = fs.readFileSync(path.join(ipcDir, 'companion_to_mod.json'), 'utf8');
+    const inbox2 = JSON.parse(inboxRaw2);
+    assert.equal(inbox2.outgoingPayloads.length, 1);
+    assert.equal(inbox2.outgoingPayloads[0].seq, inbox.outgoingPayloads[0].seq);
 
     const mgr = new IpcManager(null, tmpDir);
     assert.equal(mgr.isProxyInBandActive(), false);

@@ -49,8 +49,11 @@ export class FileIpcBridge {
   private readonly inboxPath: string;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastSeenSeq = 0;
-  private pendingOutgoingPayloads: CompanionSvcClientPayloadMessage[] = [];
-  private pendingNotices: CompanionNoticeMessage[] = [];
+  private pendingOutgoingPayloads: Array<{
+    msg: CompanionSvcClientPayloadMessage;
+    queuedAtMs: number;
+  }> = [];
+  private pendingNotices: Array<{ msg: CompanionNoticeMessage; queuedAtMs: number }> = [];
   private nextOutSeq = 1;
 
   constructor(
@@ -104,26 +107,32 @@ export class FileIpcBridge {
 
   queueOutgoingPayload(channel: string, data: Buffer): void {
     this.pendingOutgoingPayloads.push({
-      type: 'svc_client_payload',
-      v: IPC_VERSION,
-      seq: this.nextOutSeq++,
-      channel,
-      dataBase64: data.toString('base64'),
+      msg: {
+        type: 'svc_client_payload',
+        v: IPC_VERSION,
+        seq: this.nextOutSeq++,
+        channel,
+        dataBase64: data.toString('base64'),
+      },
+      queuedAtMs: Date.now(),
     });
-    if (this.pendingOutgoingPayloads.length > 64) {
+    while (this.pendingOutgoingPayloads.length > 16) {
       this.pendingOutgoingPayloads.shift();
     }
   }
 
   queueNotice(level: 'info' | 'warn' | 'error', text: string): void {
     this.pendingNotices.push({
-      type: 'notice',
-      v: IPC_VERSION,
-      seq: this.nextOutSeq++,
-      level,
-      text,
+      msg: {
+        type: 'notice',
+        v: IPC_VERSION,
+        seq: this.nextOutSeq++,
+        level,
+        text,
+      },
+      queuedAtMs: Date.now(),
     });
-    if (this.pendingNotices.length > 32) {
+    while (this.pendingNotices.length > 8) {
       this.pendingNotices.shift();
     }
   }
@@ -131,12 +140,17 @@ export class FileIpcBridge {
   writeInboxSnapshot(status: CompanionStatusMessage): void {
     fs.mkdirSync(this.ipcDir, { recursive: true });
     const now = Date.now();
+    const cutoff = now - 10_000;
+    this.pendingOutgoingPayloads = this.pendingOutgoingPayloads.filter(
+      (entry) => entry.queuedAtMs >= cutoff,
+    );
+    this.pendingNotices = this.pendingNotices.filter((entry) => entry.queuedAtMs >= cutoff);
     const inbox: CompanionIpcInboxFile = {
       v: IPC_VERSION,
       updatedAtMs: now,
       status: { ...status, seq: this.nextOutSeq++ },
-      outgoingPayloads: this.pendingOutgoingPayloads.splice(0),
-      notices: this.pendingNotices.splice(0),
+      outgoingPayloads: this.pendingOutgoingPayloads.map((entry) => entry.msg),
+      notices: this.pendingNotices.map((entry) => entry.msg),
     };
     const tmp = `${this.inboxPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(inbox), 'utf8');

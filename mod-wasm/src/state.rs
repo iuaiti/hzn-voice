@@ -6,7 +6,7 @@ use crate::ipc::{
 use std::collections::{HashMap, VecDeque};
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.1.0";
+pub const MOD_VERSION: &str = "0.1.1";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = ("push_to_talk", "key.hzn_voice.push_to_talk", "key.mouse.4");
@@ -66,8 +66,12 @@ pub struct VoiceState {
     pub whispering: bool,
 
     pub proxy_in_band_seen: bool,
+    pub file_ipc_peer_seen: bool,
     pub last_inbox_seq: u64,
     pub last_payload_seq: u64,
+    pub last_inbox_mtime_ms: u64,
+    pub last_inbox_len: u64,
+    pub last_file_write_tick: u64,
     pub next_out_seq: u64,
     pub tick_counter: u64,
 
@@ -75,12 +79,15 @@ pub struct VoiceState {
     pub entity_to_uuid: HashMap<u32, String>,
     pub outbox_ring: VecDeque<ModToCompanionMessage>,
     pub pending_proxy_ipc: Vec<ModToCompanionMessage>,
+    pub outbox_dirty: bool,
+    pub outbox_urgent_dirty: bool,
 
     pub group_name_input: String,
     pub group_type_idx: usize,
     pub close_menu_requested: bool,
     pub menu_regions: Vec<ClickRegion>,
     pub last_control_sent: Option<(bool, bool, bool, bool, bool, bool)>,
+    pub last_spatial_key: Option<(i32, i32, i32, i32, usize)>,
     pub last_notice: Option<String>,
 }
 
@@ -99,19 +106,26 @@ impl Default for VoiceState {
             prev_ptt_down: false,
             whispering: false,
             proxy_in_band_seen: false,
+            file_ipc_peer_seen: false,
             last_inbox_seq: 0,
             last_payload_seq: 0,
+            last_inbox_mtime_ms: 0,
+            last_inbox_len: 0,
+            last_file_write_tick: 0,
             next_out_seq: 1,
             tick_counter: 0,
             companion_status: CompanionStatusMessage::default(),
             entity_to_uuid: HashMap::new(),
-            outbox_ring: VecDeque::with_capacity(64),
+            outbox_ring: VecDeque::with_capacity(32),
             pending_proxy_ipc: Vec::new(),
+            outbox_dirty: false,
+            outbox_urgent_dirty: false,
             group_name_input: "Horizon".to_owned(),
             group_type_idx: 0,
             close_menu_requested: false,
             menu_regions: Vec::new(),
             last_control_sent: None,
+            last_spatial_key: None,
             last_notice: None,
         }
     }
@@ -125,13 +139,58 @@ impl VoiceState {
     }
 
     pub fn push_ipc(&mut self, msg: ModToCompanionMessage) {
+        match &msg {
+            ModToCompanionMessage::Spatial { .. } => {
+                self.pending_proxy_ipc
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
+                self.outbox_ring
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
+                self.outbox_dirty = true;
+            }
+            ModToCompanionMessage::Control { .. } => {
+                self.pending_proxy_ipc
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Control { .. }));
+                self.outbox_ring
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Control { .. }));
+                self.outbox_dirty = true;
+                self.outbox_urgent_dirty = true;
+            }
+            _ => {
+                self.outbox_dirty = true;
+                self.outbox_urgent_dirty = true;
+            }
+        }
         self.pending_proxy_ipc.push(msg.clone());
-        if self.pending_proxy_ipc.len() > 64 {
+        while self.pending_proxy_ipc.len() > 32 {
             self.pending_proxy_ipc.remove(0);
         }
         self.outbox_ring.push_back(msg);
-        while self.outbox_ring.len() > 64 {
+        while self.outbox_ring.len() > 32 {
             self.outbox_ring.pop_front();
+        }
+    }
+
+    pub fn should_queue_spatial(
+        &mut self,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw_deg: f32,
+        player_count: usize,
+        force_heartbeat: bool,
+    ) -> bool {
+        let key = (
+            (x * 4.0) as i32,
+            (y * 4.0) as i32,
+            (z * 4.0) as i32,
+            (yaw_deg / 3.0) as i32,
+            player_count,
+        );
+        if force_heartbeat || self.last_spatial_key != Some(key) {
+            self.last_spatial_key = Some(key);
+            true
+        } else {
+            false
         }
     }
 
@@ -290,6 +349,11 @@ impl VoiceState {
         self.entity_to_uuid.clear();
         self.companion_status = CompanionStatusMessage::default();
         self.last_control_sent = None;
+        self.last_spatial_key = None;
+        self.outbox_dirty = false;
+        self.outbox_urgent_dirty = false;
+        self.pending_proxy_ipc.clear();
+        self.outbox_ring.clear();
     }
 }
 
@@ -319,10 +383,51 @@ mod tests {
         let mut st = VoiceState::default();
         st.maybe_queue_control();
         assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.outbox_ring.back().unwrap().seq(), 1);
+        assert!(st.outbox_dirty);
+        assert!(st.outbox_urgent_dirty);
         st.maybe_queue_control();
         assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.outbox_ring.back().unwrap().seq(), 1);
         st.muted = true;
         st.maybe_queue_control();
-        assert_eq!(st.outbox_ring.len(), 2);
+        assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.outbox_ring.back().unwrap().seq(), 2);
+        assert!(st.outbox_dirty);
+        assert!(st.outbox_urgent_dirty);
+    }
+
+    #[test]
+    fn spatial_coalesces_and_deduplicates_stationary_pose() {
+        let mut st = VoiceState::default();
+        assert!(st.should_queue_spatial(10.0, 64.0, -5.0, 45.0, 1, false));
+        assert!(!st.should_queue_spatial(10.05, 64.0, -5.05, 45.5, 1, false));
+        assert!(st.should_queue_spatial(10.05, 64.0, -5.05, 45.5, 1, true));
+        assert!(st.should_queue_spatial(12.0, 64.0, -5.0, 45.5, 1, false));
+
+        st.queue_spatial(
+            ListenerPoseDto {
+                x: 1.0,
+                y: 64.0,
+                z: 2.0,
+                yaw_deg: 0.0,
+            },
+            "minecraft:overworld".to_owned(),
+            vec![],
+        );
+        st.queue_spatial(
+            ListenerPoseDto {
+                x: 2.0,
+                y: 64.0,
+                z: 3.0,
+                yaw_deg: 10.0,
+            },
+            "minecraft:overworld".to_owned(),
+            vec![],
+        );
+        assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.pending_proxy_ipc.len(), 1);
+        assert!(st.outbox_dirty);
+        assert!(!st.outbox_urgent_dirty);
     }
 }
