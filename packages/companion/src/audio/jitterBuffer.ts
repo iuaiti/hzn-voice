@@ -18,6 +18,7 @@ export interface ChannelDecoder {
 export class JitterBuffer {
   private readonly queue = new Map<bigint, Buffer>();
   private nextExpectedSeq: bigint | null = null;
+  private started = false;
   private consecutiveMissing = 0;
   private lastPacketAtMs = 0;
 
@@ -34,7 +35,8 @@ export class JitterBuffer {
     if (opusData.length === 0) {
       // Stop-talking packet from SVC/HZN clears buffered state cleanly.
       this.queue.clear();
-      this.nextExpectedSeq = seq + 1n;
+      this.nextExpectedSeq = null;
+      this.started = false;
       this.consecutiveMissing = 0;
       this.decoder.reset();
       return;
@@ -42,11 +44,18 @@ export class JitterBuffer {
 
     if (this.nextExpectedSeq === null) {
       this.nextExpectedSeq = seq;
+    } else if (!this.started) {
+      // Allow out-of-order arrivals before initial playout starts.
+      if (seq < this.nextExpectedSeq) {
+        this.nextExpectedSeq = seq;
+      }
     } else if (seq < this.nextExpectedSeq) {
-      // Late or duplicate packet behind playout cursor; if way behind (stream reset), re-sync.
+      // Late or duplicate packet behind active playout cursor; if way behind (stream reset), re-sync.
       if (this.nextExpectedSeq - seq > 50n) {
         this.queue.clear();
         this.nextExpectedSeq = seq;
+        this.started = false;
+        this.consecutiveMissing = 0;
         this.decoder.reset();
       } else {
         return;
@@ -73,13 +82,16 @@ export class JitterBuffer {
     }
 
     // Initial jitter cushion before starting playout.
-    if (this.consecutiveMissing === 0 && this.queue.size > 0 && !this.queue.has(this.nextExpectedSeq)) {
-      const minSeq = [...this.queue.keys()].sort((a, b) => (a < b ? -1 : 1))[0]!;
-      if (this.queue.size >= this.targetBufferFrames) {
-        this.nextExpectedSeq = minSeq;
-      } else {
+    if (!this.started) {
+      if (this.queue.size < this.targetBufferFrames) {
         return null;
       }
+      const minSeq = [...this.queue.keys()].sort((a, b) => (a < b ? -1 : 1))[0];
+      if (minSeq === undefined) {
+        return null;
+      }
+      this.nextExpectedSeq = minSeq;
+      this.started = true;
     }
 
     const pkt = this.queue.get(this.nextExpectedSeq);
