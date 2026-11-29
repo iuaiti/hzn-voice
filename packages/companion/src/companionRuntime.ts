@@ -190,7 +190,7 @@ export class CompanionRuntime {
       disabled: this.controlState.disabled,
       transmitting: telemetry.transmitting,
       whispering: telemetry.whispering,
-      micLevelDb: telemetry.micLevelDb,
+      micLevelDb: Math.round(telemetry.micLevelDb),
       selfUuid: adapterSnap?.selfUuid ?? this.playerUuid,
       talkingUuids: telemetry.talkingUuids,
       players: adapterSnap?.players ?? [],

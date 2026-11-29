@@ -116,7 +116,7 @@ fn maybe_write_file_outbox(host: &dyn ClientHost, force_disconnect: bool) {
         } else if st.outbox_urgent_dirty {
             2
         } else {
-            6
+            15
         };
         if !force_disconnect
             && st.last_file_write_tick != 0
@@ -136,7 +136,7 @@ fn maybe_write_file_outbox(host: &dyn ClientHost, force_disconnect: bool) {
     }
 }
 
-fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
+fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) -> bool {
     let meta_check = with_state(|st| {
         if st.ipc_mode == IpcMode::ProxyInBand || st.proxy_in_band_seen {
             None
@@ -145,10 +145,10 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
         }
     });
     let Some((prev_mtime, prev_len)) = meta_check else {
-        return;
+        return false;
     };
     let Ok(path) = ConfigPath::new(IPC_INBOX_FILE) else {
-        return;
+        return false;
     };
     let stat = match host.data_files().stat(&path) {
         Ok(Some(stat)) => stat,
@@ -156,7 +156,7 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
             with_state(|st| {
                 st.file_ipc_peer_seen = false;
             });
-            return;
+            return false;
         }
     };
     if !force_read
@@ -167,16 +167,16 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
         with_state(|st| {
             st.file_ipc_peer_seen = true;
         });
-        return;
+        return false;
     }
     let Ok(bytes) = host.data_files().read(&path) else {
         with_state(|st| {
             st.file_ipc_peer_seen = false;
         });
-        return;
+        return true;
     };
     let Ok(inbox) = serde_json::from_slice::<CompanionIpcInboxFile>(&bytes) else {
-        return;
+        return true;
     };
 
     let (payloads_to_send, reannounce_needed): (Vec<(String, Vec<u8>)>, bool) = with_state(|st| {
@@ -197,6 +197,7 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
             st.last_inbox_seq = inbox.status.seq;
             st.companion_status = inbox.status;
         }
+        st.prune_acked_outbox(inbox.last_ack_seq);
         if let Some(last_n) = inbox.notices.last() {
             st.last_notice = Some(last_n.text.clone());
         }
@@ -220,6 +221,7 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
     for (channel, data) in payloads_to_send {
         send_custom_payload(host, &channel, &data);
     }
+    true
 }
 
 fn collect_spatial_players(
@@ -332,6 +334,7 @@ impl Hooks for HznVoiceMod {
     fn setting_changed(&self, host: &mut dyn ClientHost, _: &mut SettingChangedEvent<'_>) {
         with_state(|st| {
             pull_settings(host, st);
+            st.settings_loaded = true;
             st.maybe_queue_control();
         });
     }
@@ -459,7 +462,10 @@ impl Hooks for HznVoiceMod {
         let camera = host.camera();
 
         with_state(|st| {
-            pull_settings(host, st);
+            if !st.settings_loaded {
+                pull_settings(host, st);
+                st.settings_loaded = true;
+            }
             st.tick_counter = st.tick_counter.wrapping_add(1);
 
             if need_hello {
@@ -508,33 +514,66 @@ impl Hooks for HznVoiceMod {
 
             let spatial_due =
                 st.companion_status.connected || st.proxy_in_band_seen || st.file_ipc_peer_seen;
-            let spatial_interval = if st.proxy_in_band_seen { 2 } else { 10 };
-            if spatial_due && st.tick_counter % spatial_interval == 0 {
+            let proxy_mode = st.proxy_in_band_seen || st.ipc_mode == IpcMode::ProxyInBand;
+            let entity_refresh_interval = if proxy_mode { 2 } else { 10 };
+            if spatial_due && st.tick_counter % entity_refresh_interval == 0 {
                 let (players, ent_map) = collect_spatial_players(host, st);
                 st.entity_to_uuid.clear();
                 for (eid, uuid) in ent_map {
                     st.entity_to_uuid.insert(eid, uuid);
                 }
                 if let Some(cam) = &camera {
-                    let force_heartbeat = st.tick_counter % 40 == 0;
-                    if st.should_queue_spatial(
-                        cam.position[0],
-                        cam.position[1],
-                        cam.position[2],
-                        cam.yaw,
-                        players.len(),
-                        force_heartbeat,
-                    ) {
-                        st.queue_spatial(
-                            ListenerPoseDto {
-                                x: cam.position[0],
-                                y: cam.position[1],
-                                z: cam.position[2],
-                                yaw_deg: cam.yaw,
-                            },
-                            cam.dimension.clone(),
-                            players,
-                        );
+                    if proxy_mode {
+                        let force_heartbeat = st.tick_counter % 40 == 0;
+                        if st.should_queue_spatial(
+                            cam.position[0],
+                            cam.position[1],
+                            cam.position[2],
+                            cam.yaw,
+                            players.len(),
+                            force_heartbeat,
+                        ) {
+                            st.queue_spatial(
+                                ListenerPoseDto {
+                                    x: cam.position[0],
+                                    y: cam.position[1],
+                                    z: cam.position[2],
+                                    yaw_deg: cam.yaw,
+                                },
+                                cam.dimension.clone(),
+                                players,
+                            );
+                        }
+                    } else {
+                        let file_spatial_interval = if !st.companion_status.talking_uuids.is_empty() {
+                            20
+                        } else {
+                            40
+                        };
+                        let needs_file_spatial =
+                            st.companion_status.protocol == "hzn" || !players.is_empty();
+                        if needs_file_spatial
+                            && st.tick_counter % file_spatial_interval == 0
+                            && st.should_queue_spatial(
+                                cam.position[0],
+                                cam.position[1],
+                                cam.position[2],
+                                cam.yaw,
+                                players.len(),
+                                false,
+                            )
+                        {
+                            st.queue_spatial(
+                                ListenerPoseDto {
+                                    x: cam.position[0],
+                                    y: cam.position[1],
+                                    z: cam.position[2],
+                                    yaw_deg: cam.yaw,
+                                },
+                                cam.dimension.clone(),
+                                players,
+                            );
+                        }
                     }
                 }
             }
@@ -547,6 +586,7 @@ impl Hooks for HznVoiceMod {
         }
 
         // Poll Companion inbox (discovering peer or reading updates via stat()), then flush IPC.
+        // Avoid reading inbox and writing outbox in the same 100 ms hook budget.
         let poll_mode: Option<bool> = with_state(|st| {
             if st.proxy_in_band_seen || st.ipc_mode == IpcMode::ProxyInBand {
                 None
@@ -556,17 +596,21 @@ impl Hooks for HznVoiceMod {
                 } else {
                     None
                 }
-            } else if st.tick_counter % 4 == 0 {
-                Some(st.tick_counter % 20 == 0)
+            } else if st.tick_counter % 5 == 0 {
+                Some(st.tick_counter % 40 == 0)
             } else {
                 None
             }
         });
-        if let Some(force_read) = poll_mode {
-            poll_file_inbox(host, force_read);
-        }
+        let inbox_read = if let Some(force_read) = poll_mode {
+            poll_file_inbox(host, force_read)
+        } else {
+            false
+        };
         flush_proxy_ipc(host);
-        maybe_write_file_outbox(host, false);
+        if !inbox_read {
+            maybe_write_file_outbox(host, false);
+        }
     }
 
     fn render_gui_post(&self, host: &dyn ClientHost, event: &mut RenderGuiPostEvent<'_>) {

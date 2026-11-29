@@ -6,7 +6,7 @@ use crate::ipc::{
 use std::collections::{HashMap, VecDeque};
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.1.4";
+pub const MOD_VERSION: &str = "0.1.5";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = (
@@ -61,6 +61,7 @@ pub struct VoiceState {
     pub hud_visible: bool,
     pub nametag_icons: bool,
     pub ipc_mode: IpcMode,
+    pub settings_loaded: bool,
 
     pub muted: bool,
     pub deafened: bool,
@@ -107,6 +108,7 @@ impl Default for VoiceState {
             hud_visible: true,
             nametag_icons: true,
             ipc_mode: IpcMode::Auto,
+            settings_loaded: false,
             muted: false,
             deafened: false,
             mic_test: false,
@@ -158,6 +160,14 @@ impl VoiceState {
 
     pub fn push_ipc(&mut self, msg: ModToCompanionMessage) {
         match &msg {
+            ModToCompanionMessage::Hello { .. } => {
+                self.pending_proxy_ipc
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Hello { .. }));
+                self.outbox_ring
+                    .retain(|m| !matches!(m, ModToCompanionMessage::Hello { .. }));
+                self.outbox_dirty = true;
+                self.outbox_urgent_dirty = true;
+            }
             ModToCompanionMessage::Spatial { .. } => {
                 self.pending_proxy_ipc
                     .retain(|m| !matches!(m, ModToCompanionMessage::Spatial { .. }));
@@ -174,6 +184,18 @@ impl VoiceState {
                 self.outbox_urgent_dirty = true;
             }
             ModToCompanionMessage::SvcServerPayload { channel, .. } => {
+                if channel == "minecraft:register"
+                    || channel == "voicechat:states"
+                    || channel == "voicechat:secret"
+                {
+                    let ch = channel.as_str();
+                    self.pending_proxy_ipc.retain(|m| {
+                        !matches!(m, ModToCompanionMessage::SvcServerPayload { channel: c, .. } if c == ch)
+                    });
+                    self.outbox_ring.retain(|m| {
+                        !matches!(m, ModToCompanionMessage::SvcServerPayload { channel: c, .. } if c == ch)
+                    });
+                }
                 self.outbox_dirty = true;
                 if channel == "minecraft:register" || channel == "voicechat:secret" {
                     self.outbox_urgent_dirty = true;
@@ -189,8 +211,14 @@ impl VoiceState {
             self.pending_proxy_ipc.remove(0);
         }
         self.outbox_ring.push_back(msg);
-        while self.outbox_ring.len() > 32 {
+        while self.outbox_ring.len() > 12 {
             self.outbox_ring.pop_front();
+        }
+    }
+
+    pub fn prune_acked_outbox(&mut self, ack_seq: u64) {
+        if ack_seq > 0 && ack_seq < self.next_out_seq {
+            self.outbox_ring.retain(|m| m.seq() > ack_seq);
         }
     }
 
@@ -394,6 +422,7 @@ impl VoiceState {
 
     pub fn reset_session(&mut self) {
         self.proxy_in_band_seen = false;
+        self.settings_loaded = false;
         self.ptt_latched = false;
         self.prev_ptt_down = false;
         self.whispering = false;
@@ -517,5 +546,47 @@ mod tests {
         }
         assert!(st.handle_menu_click([10.0, 10.0]));
         assert_eq!(st.effective_activation_mode(), "vad");
+    }
+
+    #[test]
+    fn prune_acked_outbox_and_coalesces_hello_and_svc_channels() {
+        let mut st = VoiceState::default();
+        let s1 = st.next_seq();
+        st.push_ipc(ModToCompanionMessage::Hello {
+            v: IPC_VERSION,
+            seq: s1,
+            mod_version: MOD_VERSION.to_owned(),
+            player_uuid: None,
+            player_name: None,
+            server_address: None,
+            transport: "files".to_owned(),
+        });
+        let s2 = st.next_seq();
+        st.push_ipc(ModToCompanionMessage::Hello {
+            v: IPC_VERSION,
+            seq: s2,
+            mod_version: MOD_VERSION.to_owned(),
+            player_uuid: Some("u".to_owned()),
+            player_name: Some("n".to_owned()),
+            server_address: None,
+            transport: "files".to_owned(),
+        });
+        st.push_svc_server_payload("voicechat:states".to_owned(), "A==".to_owned());
+        st.push_svc_server_payload("voicechat:states".to_owned(), "B==".to_owned());
+        st.push_svc_server_payload("voicechat:secret".to_owned(), "C==".to_owned());
+        st.push_svc_server_payload("voicechat:secret".to_owned(), "D==".to_owned());
+        // Only latest Hello, latest voicechat:states, and latest voicechat:secret remain
+        assert_eq!(st.outbox_ring.len(), 3);
+        assert_eq!(st.outbox_ring.front().unwrap().seq(), s2);
+
+        // Stale ack_seq >= next_out_seq must not wipe fresh messages
+        let stale_ack = st.next_out_seq + 50;
+        st.prune_acked_outbox(stale_ack);
+        assert_eq!(st.outbox_ring.len(), 3);
+
+        // Valid ack_seq prunes acknowledged messages while keeping newer ones
+        st.prune_acked_outbox(s2 + 2);
+        assert_eq!(st.outbox_ring.len(), 1);
+        assert_eq!(st.outbox_ring.back().unwrap().seq(), s2 + 4);
     }
 }

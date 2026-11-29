@@ -105,6 +105,7 @@ export class IpcManager extends EventEmitter<IpcManagerEvents> {
 
     if (this.isProxyInBandActive() && this.proxy) {
       this.proxy.sendClientboundCustomPayload(HZN_IPC_CHANNEL, Buffer.from(JSON.stringify(msg), 'utf8'));
+      return;
     }
     this.fileBridge.writeInboxSnapshot(msg);
   }

@@ -90,7 +90,6 @@ pub enum ModToCompanionMessage {
     Disconnect { v: u32, seq: u64 },
 }
 
-#[cfg(test)]
 impl ModToCompanionMessage {
     pub fn seq(&self) -> u64 {
         match self {
@@ -245,6 +244,8 @@ pub struct CompanionIpcInboxFile {
     #[allow(dead_code)]
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub last_ack_seq: u64,
     pub status: CompanionStatusMessage,
     #[serde(default)]
     pub outgoing_payloads: Vec<CompanionSvcClientPayloadMessage>,

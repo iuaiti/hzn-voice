@@ -151,6 +151,7 @@ export interface ModIpcOutboxFile {
 export interface CompanionIpcInboxFile {
   v: number;
   updatedAtMs: number;
+  lastAckSeq?: number;
   status: CompanionStatusMessage;
   outgoingPayloads: CompanionSvcClientPayloadMessage[];
   notices: CompanionNoticeMessage[];

@@ -68,9 +68,13 @@ export class FileIpcBridge {
   private readonly legacyOutboxPath: string;
   private readonly inboxPath: string;
   private activeOutboxPath: string | null = null;
+  private dirReady = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastSeenSeq = 0;
   private lastOutboxUpdatedAtMs = 0;
+  private lastWrittenDigest = '';
+  private lastWriteMs = 0;
+  private lastWrittenMicDb = -127;
   private pendingOutgoingPayloads: Array<{
     msg: CompanionSvcClientPayloadMessage;
     queuedAtMs: number;
@@ -101,6 +105,7 @@ export class FileIpcBridge {
       return;
     }
     fs.mkdirSync(this.ipcDir, { recursive: true });
+    this.dirReady = true;
     this.pollTimer = setInterval(() => this.pollOnce(), pollIntervalMs);
     this.pollTimer.unref();
   }
@@ -186,6 +191,7 @@ export class FileIpcBridge {
     while (this.pendingOutgoingPayloads.length > 16) {
       this.pendingOutgoingPayloads.shift();
     }
+    this.lastWrittenDigest = '';
   }
 
   queueNotice(level: 'info' | 'warn' | 'error', text: string): void {
@@ -202,25 +208,65 @@ export class FileIpcBridge {
     while (this.pendingNotices.length > 8) {
       this.pendingNotices.shift();
     }
+    this.lastWrittenDigest = '';
   }
 
-  writeInboxSnapshot(status: CompanionStatusMessage): void {
-    fs.mkdirSync(this.ipcDir, { recursive: true });
+  writeInboxSnapshot(status: CompanionStatusMessage, force = false): boolean {
+    if (!this.dirReady) {
+      fs.mkdirSync(this.ipcDir, { recursive: true });
+      this.dirReady = true;
+    }
     const now = Date.now();
     const cutoff = now - 10_000;
     this.pendingOutgoingPayloads = this.pendingOutgoingPayloads.filter(
       (entry) => entry.queuedAtMs >= cutoff,
     );
     this.pendingNotices = this.pendingNotices.filter((entry) => entry.queuedAtMs >= cutoff);
+
+    const roundedMicDb = Math.round(status.micLevelDb);
+    const digest = JSON.stringify({
+      c: status.connected,
+      p: status.protocol,
+      v: status.svcCompatVersion ?? null,
+      h: status.serverHost ?? null,
+      m: status.muted,
+      df: status.deafened,
+      dis: status.disabled,
+      tx: status.transmitting,
+      w: status.whispering,
+      am: status.activationMode ?? null,
+      mg: status.myGroupId ?? null,
+      err: status.lastError ?? null,
+      tk: status.talkingUuids,
+      pl: status.players,
+      gr: status.groups,
+      ack: this.lastSeenSeq,
+      out: this.pendingOutgoingPayloads.map((e) => e.msg.seq),
+      nt: this.pendingNotices.map((e) => e.msg.seq),
+    });
+
+    const sinceLastWrite = now - this.lastWriteMs;
+    const micDeltaLarge =
+      Math.abs(roundedMicDb - this.lastWrittenMicDb) >= 3 && sinceLastWrite >= 500;
+    if (!force && digest === this.lastWrittenDigest && sinceLastWrite < 2_000 && !micDeltaLarge) {
+      return false;
+    }
+
     const inbox: CompanionIpcInboxFile = {
       v: IPC_VERSION,
       updatedAtMs: now,
-      status: { ...status, seq: this.nextOutSeq++ },
+      lastAckSeq: this.lastSeenSeq,
+      status: { ...status, micLevelDb: roundedMicDb, seq: this.nextOutSeq++ },
       outgoingPayloads: this.pendingOutgoingPayloads.map((entry) => entry.msg),
       notices: this.pendingNotices.map((entry) => entry.msg),
     };
     const tmp = `${this.inboxPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(inbox), 'utf8');
     fs.renameSync(tmp, this.inboxPath);
+
+    this.lastWrittenDigest = digest;
+    this.lastWriteMs = now;
+    this.lastWrittenMicDb = roundedMicDb;
+    return true;
   }
 }

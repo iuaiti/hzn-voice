@@ -26,7 +26,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.4',
+            modVersion: '0.1.5',
             transport: 'files',
           },
           {
@@ -52,7 +52,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
 
     // Companion writes status + outgoing relay payload to inbox
     bridge.queueOutgoingPayload('voicechat:request_secret', Buffer.from([0, 0, 0, 21]));
-    bridge.writeInboxSnapshot({
+    const wroteInitial = bridge.writeInboxSnapshot({
       type: 'status',
       v: IPC_VERSION,
       seq: 1,
@@ -69,15 +69,17 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
       players: [],
       groups: [],
     });
+    assert.equal(wroteInitial, true);
 
     const inboxRaw = fs.readFileSync(path.join(ipcDir, 'companion_to_mod.json'), 'utf8');
     const inbox = JSON.parse(inboxRaw);
     assert.equal(inbox.status.connected, true);
+    assert.equal(inbox.lastAckSeq, 2);
     assert.equal(inbox.outgoingPayloads.length, 1);
     assert.equal(inbox.outgoingPayloads[0].channel, 'voicechat:request_secret');
 
-    // Second consecutive snapshot retains recent outgoingPayloads for slower-polling mod readers
-    bridge.writeInboxSnapshot({
+    // Back-to-back unchanged snapshot skips redundant disk write
+    const wroteUnchanged = bridge.writeInboxSnapshot({
       type: 'status',
       v: IPC_VERSION,
       seq: 2,
@@ -94,10 +96,50 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
       players: [],
       groups: [],
     });
+    assert.equal(wroteUnchanged, false);
     const inboxRaw2 = fs.readFileSync(path.join(ipcDir, 'companion_to_mod.json'), 'utf8');
     const inbox2 = JSON.parse(inboxRaw2);
     assert.equal(inbox2.outgoingPayloads.length, 1);
     assert.equal(inbox2.outgoingPayloads[0].seq, inbox.outgoingPayloads[0].seq);
+
+    // Discrete state change (muted=true) or new outgoing payload immediately writes
+    const wroteMuted = bridge.writeInboxSnapshot({
+      type: 'status',
+      v: IPC_VERSION,
+      seq: 3,
+      connected: true,
+      protocol: 'svc',
+      svcCompatVersion: 21,
+      muted: true,
+      deafened: false,
+      disabled: false,
+      transmitting: false,
+      whispering: false,
+      micLevelDb: -127,
+      talkingUuids: [],
+      players: [],
+      groups: [],
+    });
+    assert.equal(wroteMuted, true);
+    bridge.queueOutgoingPayload('voicechat:client_state', Buffer.from([1, 0]));
+    const wroteQueued = bridge.writeInboxSnapshot({
+      type: 'status',
+      v: IPC_VERSION,
+      seq: 4,
+      connected: true,
+      protocol: 'svc',
+      svcCompatVersion: 21,
+      muted: true,
+      deafened: false,
+      disabled: false,
+      transmitting: false,
+      whispering: false,
+      micLevelDb: -127,
+      talkingUuids: [],
+      players: [],
+      groups: [],
+    });
+    assert.equal(wroteQueued, true);
 
     // Simulate restarted HMod writing seq=1 with a newer updatedAtMs -> Companion resets lastSeenSeq
     fs.writeFileSync(
@@ -110,7 +152,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.4',
+            modVersion: '0.1.5',
             transport: 'files',
           },
         ],
@@ -177,7 +219,7 @@ test('FileIpcBridge reads zero-fsync settings outbox, prefers newer source, and 
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.4',
+            modVersion: '0.1.5',
             transport: 'files',
           },
           {
@@ -203,6 +245,30 @@ test('FileIpcBridge reads zero-fsync settings outbox, prefers newer source, and 
     assert.equal(received.length, 3);
     assert.equal(received[1]!.seq, 1);
     assert.equal(received[2]!.type, 'control');
+
+    // Writing snapshot after processing seq=2 reports lastAckSeq=2
+    const wroteAfterSwitch = bridge.writeInboxSnapshot({
+      type: 'status',
+      v: IPC_VERSION,
+      seq: 1,
+      connected: true,
+      protocol: 'svc',
+      svcCompatVersion: 20,
+      muted: false,
+      deafened: false,
+      disabled: false,
+      transmitting: false,
+      whispering: false,
+      micLevelDb: -40,
+      talkingUuids: [],
+      players: [],
+      groups: [],
+    });
+    assert.equal(wroteAfterSwitch, true);
+    const settingsInbox = JSON.parse(
+      fs.readFileSync(path.join(bridge.getIpcDirectory(), 'companion_to_mod.json'), 'utf8'),
+    );
+    assert.equal(settingsInbox.lastAckSeq, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

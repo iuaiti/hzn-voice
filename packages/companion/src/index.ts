@@ -11,7 +11,7 @@ export * from './ipc/index.js';
 export * from './hzn/index.js';
 export * from './companionRuntime.js';
 
-const VERSION = '0.1.4';
+const VERSION = '0.1.5';
 
 function parseArg(name: string): string | undefined {
   const prefix = `--${name}=`;

@@ -170,13 +170,13 @@ jobs:
           if [ "${{ matrix.ext }}" = "tar.gz" ]; then
             OUT="$("${STAGE}/hzn-voice" --version)"
             echo "CLI output: ${OUT}"
-            echo "${OUT}" | grep -q "hzn-voice 0.1.4"
+            echo "${OUT}" | grep -q "hzn-voice 0.1.5"
             "${STAGE}/runtime/node" --input-type=module -e "import { createRequire } from 'node:module'; import path from 'node:path'; import { pathToFileURL } from 'node:url'; const r = createRequire(pathToFileURL(path.resolve('${STAGE}/app/companion.mjs'))); const Opus = r('opusscript'); const enc = new Opus(48000, 1, Opus.Application.VOIP); enc.delete(); console.log('opusscript wasm ok');"
           else
             WIN_STAGE="$(cygpath -w "${STAGE}")"
             OUT="$(cmd //c "${WIN_STAGE}\\hzn-voice.cmd" --version)"
             echo "CLI output: ${OUT}"
-            echo "${OUT}" | grep -q "hzn-voice 0.1.4"
+            echo "${OUT}" | grep -q "hzn-voice 0.1.5"
             "${STAGE}/runtime/node.exe" --input-type=module -e "import { createRequire } from 'node:module'; import path from 'node:path'; import { pathToFileURL } from 'node:url'; const r = createRequire(pathToFileURL(path.resolve('${STAGE}/app/companion.mjs'))); const Opus = r('opusscript'); const enc = new Opus(48000, 1, Opus.Application.VOIP); enc.delete(); console.log('opusscript wasm ok');"
           fi
 
