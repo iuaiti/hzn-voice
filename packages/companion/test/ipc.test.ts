@@ -26,7 +26,7 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
             type: 'hello',
             v: IPC_VERSION,
             seq: 1,
-            modVersion: '0.1.1',
+            modVersion: '0.1.2',
             transport: 'files',
           },
           {
@@ -98,6 +98,28 @@ test('FileIpcBridge exchanges mod_to_companion and companion_to_mod snapshots at
     const inbox2 = JSON.parse(inboxRaw2);
     assert.equal(inbox2.outgoingPayloads.length, 1);
     assert.equal(inbox2.outgoingPayloads[0].seq, inbox.outgoingPayloads[0].seq);
+
+    // Simulate restarted HMod writing seq=1 with a newer updatedAtMs -> Companion resets lastSeenSeq
+    fs.writeFileSync(
+      outboxPath,
+      JSON.stringify({
+        v: IPC_VERSION,
+        updatedAtMs: Date.now() + 5000,
+        messages: [
+          {
+            type: 'hello',
+            v: IPC_VERSION,
+            seq: 1,
+            modVersion: '0.1.2',
+            transport: 'files',
+          },
+        ],
+      }),
+      'utf8',
+    );
+    bridge.pollOnce();
+    assert.equal(received.length, 3);
+    assert.equal(received[2]!.seq, 1);
 
     const mgr = new IpcManager(null, tmpDir);
     assert.equal(mgr.isProxyInBandActive(), false);

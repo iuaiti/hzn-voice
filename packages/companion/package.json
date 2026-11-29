@@ -1,6 +1,6 @@
 {
   "name": "@hzn-voice/companion",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -24,7 +24,7 @@
     "hzn-voice": "./dist/index.js"
   },
   "dependencies": {
-    "@hzn-voice/protocol-common": "0.1.1",
+    "@hzn-voice/protocol-common": "0.1.2",
     "opusscript": "^0.1.1"
   }
 }

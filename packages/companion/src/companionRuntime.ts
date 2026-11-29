@@ -37,6 +37,35 @@ export interface CompanionConfig {
   svcCompatVersion: 'auto' | 21 | 20 | 18;
   playerUuid?: string;
   playerName?: string;
+  onLog?: (msg: string) => void;
+}
+
+function extractRemoteHost(address?: string): string | null {
+  if (!address) {
+    return null;
+  }
+  const trimmed = address.trim();
+  if (!trimmed) {
+    return null;
+  }
+  let host = trimmed;
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']');
+    if (endBracket > 1) {
+      host = trimmed.slice(1, endBracket);
+    }
+  } else {
+    const firstColon = trimmed.indexOf(':');
+    const lastColon = trimmed.lastIndexOf(':');
+    if (firstColon > 0 && firstColon === lastColon) {
+      host = trimmed.slice(0, firstColon);
+    }
+  }
+  const lower = host.toLowerCase();
+  if (!host || lower === '127.0.0.1' || lower === 'localhost' || lower === '::1') {
+    return null;
+  }
+  return host;
 }
 
 export class CompanionRuntime {
@@ -59,11 +88,13 @@ export class CompanionRuntime {
     micTest: false,
   };
 
+  private resolvedMcServerHost: string;
   private playerUuid: string;
   private playerName: string;
   private lastError: string | undefined;
 
   constructor(private readonly config: CompanionConfig) {
+    this.resolvedMcServerHost = config.targetHost;
     this.playerUuid = config.playerUuid ?? '00000000-0000-4000-8000-000000000001';
     this.playerName = config.playerName ?? 'HorizonPlayer';
 
@@ -105,6 +136,7 @@ export class CompanionRuntime {
 
   async start(): Promise<{ proxyPort?: number }> {
     await this.audioEngine.start((status) => {
+      this.config.onLog?.(`Audio: ${status}`);
       if (status.startsWith('stderr:')) {
         this.lastError = status;
       }
@@ -177,7 +209,7 @@ export class CompanionRuntime {
       return this.svcAdapter;
     }
     const svc = new SvcAdapter({
-      mcServerHost: this.config.targetHost,
+      mcServerHost: this.resolvedMcServerHost,
       preferredCompatVersion: this.config.svcCompatVersion,
       sendPluginPayload: (channel, data) => {
         this.ipc.sendSvcClientPayload(channel, data);
@@ -224,25 +256,42 @@ export class CompanionRuntime {
       this.pushStatusSnapshot();
     });
     adapter.on('connected', () => {
+      const snap = adapter.getSnapshot();
+      this.config.onLog?.(
+        `Voice connected (${snap.protocol}${snap.compatVersion ? ` v${snap.compatVersion}` : ''} -> ${snap.serverHost ?? 'unknown'})`,
+      );
       this.pushStatusSnapshot();
     });
-    adapter.on('disconnected', () => {
+    adapter.on('disconnected', (reason) => {
+      this.config.onLog?.(`Voice disconnected (${reason ?? 'closed'})`);
       this.pushStatusSnapshot();
     });
     adapter.on('notice', (level, text) => {
+      this.config.onLog?.(`[${level}] ${text}`);
       this.ipc.sendNotice(level, text);
     });
   }
 
   private wireEvents(): void {
     if (this.proxy) {
+      this.proxy.on('clientConnected', (info) => {
+        this.config.onLog?.(`Proxy client connected (protocol=${info.protocolVersion})`);
+      });
       this.proxy.on('loginSuccess', (uuid, name) => {
         this.playerUuid = uuid;
         this.playerName = name;
+        this.config.onLog?.(`Proxy login success: ${name} (${uuid})`);
+      });
+      this.proxy.on('enterPlay', () => {
+        if (this.config.protocol !== 'hzn') {
+          this.ensureSvcAdapter().startProactiveHandshake(400, 2000);
+        }
       });
       this.proxy.on('registerChannels', (side, channels) => {
         if (side === 'server' && this.config.protocol !== 'hzn') {
-          if (channels.some((c) => c.startsWith('voicechat:'))) {
+          const svcChannels = channels.filter((c) => c.startsWith('voicechat:'));
+          if (svcChannels.length > 0) {
+            this.config.onLog?.(`Server registered SVC channels: ${svcChannels.join(', ')}`);
             this.ensureSvcAdapter().onServerRegisteredChannels(channels);
           }
         }
@@ -253,15 +302,20 @@ export class CompanionRuntime {
         }
       });
       this.proxy.on('clientDisconnected', () => {
+        this.config.onLog?.('Proxy client disconnected');
         this.svcAdapter?.disconnect();
       });
       this.proxy.on('onlineModePassthrough', () => {
+        this.config.onLog?.(
+          'Online-mode server detected: switched proxy to raw passthrough (using HMod file IPC)',
+        );
         this.ipc.sendNotice(
           'info',
           'Online-mode server detected: using raw passthrough + HMod relay',
         );
       });
       this.proxy.on('error', (err) => {
+        this.config.onLog?.(`Proxy error: ${err.message}`);
         this.lastError = err.message;
       });
     }
@@ -269,8 +323,20 @@ export class CompanionRuntime {
     this.ipc.on('hello', (msg) => {
       if (msg.playerUuid) this.playerUuid = msg.playerUuid;
       if (msg.playerName) this.playerName = msg.playerName;
+      this.config.onLog?.(
+        `HMod hello: player=${msg.playerName ?? msg.playerUuid ?? 'unknown'} server=${msg.serverAddress ?? 'unknown'} transport=${msg.transport} v${msg.modVersion}`,
+      );
+      if (!this.ipc.isProxyInBandActive()) {
+        const remoteHost = extractRemoteHost(msg.serverAddress);
+        if (remoteHost) {
+          this.resolvedMcServerHost = remoteHost;
+          this.svcAdapter?.setServerHost(remoteHost);
+        }
+      }
       if (this.config.protocol === 'hzn' && this.config.hznServerUrl && !this.hznAdapter?.isConnected()) {
         void this.startHznAdapter();
+      } else if (this.config.protocol !== 'hzn') {
+        this.ensureSvcAdapter().startProactiveHandshake(400, 2000);
       }
       this.pushStatusSnapshot();
     });

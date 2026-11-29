@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { CompanionRuntime, type CompanionConfig } from './companionRuntime.js';
+import { resolveDefaultHorizonDirs } from './ipc/index.js';
 
 export * from './proxy/index.js';
 export * from './svc/index.js';
@@ -9,7 +11,7 @@ export * from './ipc/index.js';
 export * from './hzn/index.js';
 export * from './companionRuntime.js';
 
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 
 function parseArg(name: string): string | undefined {
   const prefix = `--${name}=`;
@@ -91,6 +93,18 @@ if (isEntrypoint) {
   const activationMode: CompanionConfig['activationMode'] =
     parseArg('activation') === 'vad' ? 'vad' : 'ptt';
 
+  const explicitHorizonDir = parseArg('horizon-dir');
+  if (explicitHorizonDir && !fs.existsSync(path.join(explicitHorizonDir, 'horizon-mods'))) {
+    const detected = resolveDefaultHorizonDirs().find((d) =>
+      fs.existsSync(path.join(d, 'horizon-mods')),
+    );
+    if (detected && path.resolve(detected) !== path.resolve(explicitHorizonDir)) {
+      console.warn(
+        `[hzn-voice] WARN: --horizon-dir="${explicitHorizonDir}" does not contain horizon-mods/; detected Horizon at "${detected}". Consider omitting --horizon-dir or using --horizon-dir="${detected}".`,
+      );
+    }
+  }
+
   const runtime = new CompanionRuntime({
     protocol,
     listenHost: listen.host,
@@ -100,7 +114,7 @@ if (isEntrypoint) {
     hznServerUrl: parseArg('hzn-server'),
     hznSharedSecret: parseArg('hzn-secret') ?? process.env['HZN_VOICE_SECRET'],
     hznToken: parseArg('hzn-token'),
-    horizonDir: parseArg('horizon-dir'),
+    horizonDir: explicitHorizonDir,
     audioMode,
     inputDevice: parseArg('input-device'),
     outputDevice: parseArg('output-device'),
@@ -111,6 +125,7 @@ if (isEntrypoint) {
     svcCompatVersion,
     playerUuid: parseArg('player-uuid'),
     playerName: parseArg('player-name'),
+    onLog: (line) => console.log(`[hzn-voice] ${line}`),
   });
 
   runtime

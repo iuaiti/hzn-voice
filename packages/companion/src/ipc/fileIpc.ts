@@ -49,6 +49,7 @@ export class FileIpcBridge {
   private readonly inboxPath: string;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastSeenSeq = 0;
+  private lastOutboxUpdatedAtMs = 0;
   private pendingOutgoingPayloads: Array<{
     msg: CompanionSvcClientPayloadMessage;
     queuedAtMs: number;
@@ -95,9 +96,28 @@ export class FileIpcBridge {
       if (!parsed || !Array.isArray(parsed.messages)) {
         return;
       }
+      if (parsed.messages.length > 0) {
+        let maxSeq = 0;
+        for (const m of parsed.messages) {
+          if (typeof m.seq === 'number' && m.seq > maxSeq) {
+            maxSeq = m.seq;
+          }
+        }
+        if (
+          maxSeq > 0 &&
+          maxSeq < this.lastSeenSeq &&
+          typeof parsed.updatedAtMs === 'number' &&
+          parsed.updatedAtMs !== this.lastOutboxUpdatedAtMs
+        ) {
+          this.lastSeenSeq = 0;
+        }
+      }
       const fresh = parsed.messages.filter((m) => typeof m.seq === 'number' && m.seq > this.lastSeenSeq);
       if (fresh.length > 0) {
         this.lastSeenSeq = fresh[fresh.length - 1]!.seq;
+        if (typeof parsed.updatedAtMs === 'number') {
+          this.lastOutboxUpdatedAtMs = parsed.updatedAtMs;
+        }
         this.onMessages(fresh);
       }
     } catch {

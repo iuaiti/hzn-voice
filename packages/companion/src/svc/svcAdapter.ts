@@ -32,6 +32,18 @@ import {
 
 export type SendPluginPayloadFn = (channel: string, data: Buffer) => void;
 
+const SVC_CLIENT_CHANNELS = [
+  'voicechat:secret',
+  'voicechat:state',
+  'voicechat:states',
+  'voicechat:remove_state',
+  'voicechat:add_group',
+  'voicechat:remove_group',
+  'voicechat:joined_group',
+  'voicechat:add_category',
+  'voicechat:remove_category',
+];
+
 export interface SvcAdapterOptions {
   mcServerHost: string;
   preferredCompatVersion?: 'auto' | 21 | 20 | 18;
@@ -42,13 +54,17 @@ export interface SvcAdapterOptions {
 export class SvcAdapter extends VoiceAdapter {
   readonly protocol = 'svc' as const;
 
+  private mcServerHost: string;
   private compatVersion = 21;
   private cipherMode: SvcCipherMode = 'gcm';
   private secretRequested = false;
+  private registeredClientChannels = false;
+  private serverHintedCompat = false;
   private secretData: SvcSecretData | null = null;
   private voiceTarget: { host: string; port: number } | null = null;
 
   private socket: dgram.Socket | null = null;
+  private probeTimer: NodeJS.Timeout | null = null;
   private authTimer: NodeJS.Timeout | null = null;
   private timeoutTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -70,10 +86,20 @@ export class SvcAdapter extends VoiceAdapter {
 
   constructor(private readonly options: SvcAdapterOptions) {
     super();
+    this.mcServerHost = options.mcServerHost;
     if (options.preferredCompatVersion && options.preferredCompatVersion !== 'auto') {
       this.compatVersion = options.preferredCompatVersion;
       this.cipherMode = options.preferredCompatVersion <= 18 ? 'cbc' : 'gcm';
     }
+  }
+
+  setServerHost(host: string): void {
+    const trimmed = host.trim();
+    if (!trimmed || trimmed === '127.0.0.1' || trimmed === 'localhost' || trimmed === '::1') {
+      return;
+    }
+    this.mcServerHost = trimmed;
+    this.emitState();
   }
 
   isConnected(): boolean {
@@ -91,7 +117,7 @@ export class SvcAdapter extends VoiceAdapter {
       compatVersion: this.compatVersion,
       serverHost: this.voiceTarget
         ? `${this.voiceTarget.host}:${this.voiceTarget.port}`
-        : this.options.mcServerHost,
+        : this.mcServerHost,
       selfUuid: this.secretData?.playerUuid,
       groupsEnabled: this.secretData?.groupsEnabled ?? false,
       voiceDistance: this.secretData?.voiceChatDistance ?? 48.0,
@@ -111,6 +137,9 @@ export class SvcAdapter extends VoiceAdapter {
     if (!hasSvc) {
       return;
     }
+
+    this.serverHintedCompat = true;
+    this.clearProbeTimer();
 
     if (!this.options.preferredCompatVersion || this.options.preferredCompatVersion === 'auto') {
       if (channels.includes('voicechat:client_state')) {
@@ -133,6 +162,55 @@ export class SvcAdapter extends VoiceAdapter {
   }
 
   /**
+   * Starts proactive SVC secret requests when entering Play phase without requiring
+   * `minecraft:register` in play phase (supports Paper/ViaVersion config-phase registration
+   * and mid-session Companion launches) and falls back across compat versions 21 -> 20 -> 18.
+   */
+  startProactiveHandshake(initialDelayMs = 400, retryIntervalMs = 2000): void {
+    if (this.secretData || this.secretRequested || this.probeTimer) {
+      return;
+    }
+
+    const candidates: number[] =
+      this.options.preferredCompatVersion && this.options.preferredCompatVersion !== 'auto'
+        ? [this.options.preferredCompatVersion]
+        : [21, 20, 18];
+
+    const attemptProbe = (idx: number) => {
+      this.probeTimer = null;
+      if (this.secretData || idx >= candidates.length) {
+        return;
+      }
+      if (!this.registeredClientChannels) {
+        this.registeredClientChannels = true;
+        this.options.sendPluginPayload(
+          'minecraft:register',
+          Buffer.from(SVC_CLIENT_CHANNELS.join('\0'), 'utf8'),
+        );
+      }
+      if (idx === 0 && this.secretRequested) {
+        return;
+      }
+      if (idx > 0 && this.serverHintedCompat) {
+        return;
+      }
+
+      const ver = candidates[idx]!;
+      this.requestSecret(ver);
+      this.emit('notice', 'info', `Requesting SVC handshake (v${ver})`);
+      this.emitState();
+
+      if (idx + 1 < candidates.length && !this.secretData && !this.serverHintedCompat) {
+        this.probeTimer = setTimeout(() => attemptProbe(idx + 1), retryIntervalMs);
+        this.probeTimer.unref();
+      }
+    };
+
+    this.probeTimer = setTimeout(() => attemptProbe(0), initialDelayMs);
+    this.probeTimer.unref();
+  }
+
+  /**
    * Manually triggers `voicechat:request_secret` (e.g. if server did not send register in play phase).
    */
   requestSecret(forceCompatVersion?: number): void {
@@ -151,14 +229,20 @@ export class SvcAdapter extends VoiceAdapter {
     try {
       switch (channel) {
         case 'voicechat:secret': {
+          this.clearProbeTimer();
           const parsed = decodeSecretPacket(data, this.compatVersion);
           this.secretData = parsed;
           this.voiceTarget = parseVoiceHost(
             parsed.voiceHost,
-            this.options.mcServerHost,
+            this.mcServerHost,
             parsed.serverPort,
           );
           this.lastError = undefined;
+          this.emit(
+            'notice',
+            'info',
+            `SVC secret received, connecting UDP ${this.voiceTarget.host}:${this.voiceTarget.port}`,
+          );
           this.syncOwnClientState();
           this.connectUdp();
           this.emitState();
@@ -318,6 +402,8 @@ export class SvcAdapter extends VoiceAdapter {
     this.connected = false;
     this.authNonce = undefined;
     this.secretRequested = false;
+    this.registeredClientChannels = false;
+    this.serverHintedCompat = false;
     this.secretData = null;
     this.voiceTarget = null;
     this.players.clear();
@@ -431,6 +517,7 @@ export class SvcAdapter extends VoiceAdapter {
             clearInterval(this.authTimer);
             this.authTimer = null;
           }
+          this.emit('notice', 'info', `SVC UDP connected (v${this.compatVersion})`);
           this.emit('connected');
           this.emitState();
         }
@@ -540,7 +627,15 @@ export class SvcAdapter extends VoiceAdapter {
     }
   }
 
+  private clearProbeTimer(): void {
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+  }
+
   private clearTimers(): void {
+    this.clearProbeTimer();
     if (this.authTimer) {
       clearInterval(this.authTimer);
       this.authTimer = null;

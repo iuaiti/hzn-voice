@@ -174,10 +174,20 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
         return;
     };
 
-    let payloads_to_send: Vec<(String, Vec<u8>)> = with_state(|st| {
+    let (payloads_to_send, reannounce_needed): (Vec<(String, Vec<u8>)>, bool) = with_state(|st| {
+        let was_peer_seen = st.file_ipc_peer_seen;
         st.file_ipc_peer_seen = true;
         st.last_inbox_mtime_ms = stat.modified_millis;
         st.last_inbox_len = stat.len;
+
+        let companion_restarted = inbox.status.seq > 0 && inbox.status.seq < st.last_inbox_seq;
+        let reannounce = !was_peer_seen || companion_restarted;
+        if reannounce {
+            st.last_inbox_seq = 0;
+            st.last_payload_seq = 0;
+            st.last_control_sent = None;
+        }
+
         if inbox.status.seq > st.last_inbox_seq {
             st.last_inbox_seq = inbox.status.seq;
             st.companion_status = inbox.status;
@@ -194,8 +204,13 @@ fn poll_file_inbox(host: &mut dyn ClientHost, force_read: bool) {
                 }
             }
         }
-        out
+        (out, reannounce)
     });
+
+    if reannounce_needed {
+        let mut announced = SESSION_ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
+        *announced = false;
+    }
 
     for (channel, data) in payloads_to_send {
         send_custom_payload(host, &channel, &data);
@@ -430,6 +445,7 @@ impl Hooks for HznVoiceMod {
             st.tick_counter = st.tick_counter.wrapping_add(1);
 
             if need_hello {
+                st.last_control_sent = None;
                 let seq = st.next_seq();
                 let transport = if st.ipc_mode == IpcMode::DataFiles {
                     "files"

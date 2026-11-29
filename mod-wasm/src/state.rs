@@ -6,7 +6,7 @@ use crate::ipc::{
 use std::collections::{HashMap, VecDeque};
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.1.1";
+pub const MOD_VERSION: &str = "0.1.2";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = ("push_to_talk", "key.hzn_voice.push_to_talk", "key.mouse.4");

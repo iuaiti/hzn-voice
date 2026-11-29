@@ -1,6 +1,6 @@
 {
   "name": "@hzn-voice/voice-server",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -10,7 +10,7 @@
     "hzn-voice-server": "./dist/index.js"
   },
   "dependencies": {
-    "@hzn-voice/protocol-common": "0.1.1",
-    "@hzn-voice/companion": "0.1.1"
+    "@hzn-voice/protocol-common": "0.1.2",
+    "@hzn-voice/companion": "0.1.2"
   }
 }

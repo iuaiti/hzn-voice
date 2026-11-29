@@ -246,3 +246,91 @@ test('SvcAdapter completes full handshake and encrypted UDP audio with SVC v21 s
 test('SvcAdapter auto-negotiates and completes handshake with legacy SVC v20 server', async () => {
   await runMockSvcServerTest(20);
 });
+
+test('SvcAdapter startProactiveHandshake registers channels and falls back 21 -> 20 -> 18 over AES-CBC', async () => {
+  const secret = crypto.randomBytes(16);
+  const playerUuid = '11111111-2222-4333-8444-555555555555';
+  const sentPluginPackets: Array<{ channel: string; data: Buffer }> = [];
+  const udpServer = dgram.createSocket('udp4');
+
+  udpServer.on('message', (raw, rinfo) => {
+    const hdr = decodeClientUdpDatagramHeader(raw);
+    assert.ok(hdr);
+    assert.equal(hdr.headerIdUuid, playerUuid);
+    const plaintext = decryptSvcPayload(secret, hdr.encryptedPayload, 'cbc');
+    const msg = decodeSvcUdpInner(plaintext, 18);
+    if (msg.id === SvcUdpPacketId.Authenticate) {
+      udpServer.send(
+        encodeServerUdpDatagram(secret, { id: SvcUdpPacketId.AuthenticateAck }, 18, 'cbc'),
+        rinfo.port,
+        rinfo.address,
+      );
+    } else if (msg.id === SvcUdpPacketId.ConnectionCheck) {
+      udpServer.send(
+        encodeServerUdpDatagram(secret, { id: SvcUdpPacketId.ConnectionCheckAck }, 18, 'cbc'),
+        rinfo.port,
+        rinfo.address,
+      );
+    }
+  });
+
+  await new Promise<void>((resolve) => udpServer.bind(0, '127.0.0.1', resolve));
+  const udpPort = udpServer.address().port;
+
+  let connectedPromiseResolve: (() => void) | null = null;
+  const connectedPromise = new Promise<void>((resolve) => {
+    connectedPromiseResolve = resolve;
+  });
+
+  const adapter = new SvcAdapter({
+    mcServerHost: '127.0.0.1',
+    preferredCompatVersion: 'auto',
+    sendPluginPayload: (channel, data) => {
+      sentPluginPackets.push({ channel, data });
+      if (channel === 'voicechat:request_secret') {
+        const ver = new ByteReader(data).readInt32();
+        if (ver === 18) {
+          // Simulate server accepting only compat v18 and responding asynchronously
+          queueMicrotask(() => {
+            adapter.onServerPluginPayload(
+              'voicechat:secret',
+              encodeSecretPacket(
+                {
+                  secret,
+                  connectionId: playerUuid,
+                  serverPort: udpPort,
+                  playerUuid,
+                  codec: 0,
+                  mtuSize: 1024,
+                  voiceChatDistance: 48,
+                  keepAlive: 1000,
+                  groupsEnabled: true,
+                  voiceHost: '',
+                  allowRecording: false,
+                },
+                18,
+              ),
+            );
+          });
+        }
+      }
+    },
+  });
+  adapter.on('connected', () => connectedPromiseResolve?.());
+
+  try {
+    adapter.startProactiveHandshake(10, 20);
+    await connectedPromise;
+
+    assert.equal(adapter.isConnected(), true);
+    assert.equal(adapter.getCompatibilityVersion(), 18);
+    assert.equal(sentPluginPackets[0]!.channel, 'minecraft:register');
+    const requestedVersions = sentPluginPackets
+      .filter((p) => p.channel === 'voicechat:request_secret')
+      .map((p) => new ByteReader(p.data).readInt32());
+    assert.deepEqual(requestedVersions, [21, 20, 18]);
+  } finally {
+    adapter.disconnect();
+    await new Promise<void>((resolve) => udpServer.close(() => resolve()));
+  }
+});
