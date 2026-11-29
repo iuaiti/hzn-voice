@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ByteReader, ByteWriter, IPC_VERSION } from '@hzn-voice/protocol-common';
 import { CompanionRuntime } from '../src/companionRuntime.js';
-import { FRAME_SAMPLES, HeadlessLoopbackBackend, SAMPLE_RATE } from '../src/audio/index.js';
+import { FRAME_SAMPLES, type HeadlessLoopbackBackend, SAMPLE_RATE } from '../src/audio/index.js';
 import {
   encodeMcPacket,
   encodeRegisterChannels,

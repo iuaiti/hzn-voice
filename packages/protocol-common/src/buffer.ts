@@ -47,7 +47,7 @@ export function encodeVarInt(value: number): Buffer {
 export function decodeVarInt(buf: Uint8Array, offset = 0): { value: number; bytesRead: number } {
   let numRead = 0;
   let result = 0;
-  let read = 0;
+  let read: number;
   do {
     if (offset + numRead >= buf.length) {
       throw new RangeError('Unexpected end of buffer while reading VarInt');
