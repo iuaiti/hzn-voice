@@ -38,6 +38,7 @@ Everything runs natively inside Horizon Rust as a single source-packaged `.hmod`
 - **Dependency Safety:** `mod-native/Cargo.lock` pins only crates already in Horizon `f1bb66f`'s lockfile (`rusty-opus 1.0.2`, `aes 0.8.4`, `getrandom 0.3.4`, and `libc 0.2.190` on Linux) with zero native `links` collisions (`registry_inventory.rs` safe).
 - **Audio Library Runtime Requirement on Linux:** Uses system `libpulse-simple.so.0` (standard on Ubuntu/PipeWire/PulseAudio desktops) or `libasound.so.2` at runtime without needing `-dev` packages or `alsa-sys`.
 - **Single-Commit Native ABI:** As a `[native]` Horizon mod targeting `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`, update `[native] horizon` when migrating to a newer Horizon Nightly build (`v0.1.5` WASM remains on `main`).
+- **Upstream Signed SDK Availability:** Horizon Launcher downloads signed prebuilt SDK slices (`sdk-f1bb66f353cf67f2aa4665293fc75c8d91186fc7`) from `horizon-rust/horizon` by default. If that upstream release endpoint is unavailable (HTTP 404), compiling native mods locally requires pointing `HORIZON_SDK_BASE` to a signed SDK mirror/directory or using a developer install with `HORIZON_LAUNCHER_DEVELOPER_SDK` built via `tools/prebuilt_game.py build`.
 
 ---
 

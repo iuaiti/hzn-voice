@@ -176,18 +176,59 @@ jobs:
             mod-native/src/audio_backend.rs
           rm -f /tmp/libaudio_backend_win.rlib
 
-      - name: Stage unmodified native .hmod project & pack via cargo horizon-mod build
+      - name: Stage unmodified native .hmod project & pack via Horizon Package::pack_directory
         run: |
           set -o pipefail
           STAGE=".horizon-upstream/.mod-native-pack"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
           cp -R mod-native/Cargo.toml mod-native/Cargo.lock mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
-          export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
-          cd "${STAGE}"
-          cargo horizon-mod build 2>&1 | tee ../../mod-native-pack.log
-          if grep -Fq 'warning: `mod-hzn_voice`' ../../mod-native-pack.log; then
-            echo "::error::Compiler warnings detected in cargo horizon-mod build"
+          HELPER=".horizon-upstream/crates/horizon-mod-package/examples/pack_native_hmod.rs"
+          mkdir -p "$(dirname "${HELPER}")"
+          cat > "${HELPER}" <<'RS'
+          use horizon_mod_package::Package;
+          use std::path::PathBuf;
+          use std::process::ExitCode;
+
+          fn main() -> ExitCode {
+              let mut args = std::env::args_os().skip(1);
+              let Some(root) = args.next().map(PathBuf::from) else {
+                  eprintln!("usage: pack_native_hmod <project-dir> <output.hmod>");
+                  return ExitCode::FAILURE;
+              };
+              let Some(out) = args.next().map(PathBuf::from) else {
+                  eprintln!("usage: pack_native_hmod <project-dir> <output.hmod>");
+                  return ExitCode::FAILURE;
+              };
+              let bytes = match Package::pack_directory(&root) {
+                  Ok(bytes) => bytes,
+                  Err(err) => {
+                      eprintln!("pack_directory failed: {err}");
+                      return ExitCode::FAILURE;
+                  }
+              };
+              if let Some(parent) = out.parent() {
+                  if let Err(err) = std::fs::create_dir_all(parent) {
+                      eprintln!("create_dir_all failed: {err}");
+                      return ExitCode::FAILURE;
+                  }
+              }
+              if let Err(err) = std::fs::write(&out, bytes) {
+                  eprintln!("write failed: {err}");
+                  return ExitCode::FAILURE;
+              }
+              println!("Packed {}", out.display());
+              ExitCode::SUCCESS
+          }
+          RS
+          trap 'rm -f "${HELPER}"' EXIT
+          cargo +${RUST_VERSION} run --release \
+            --manifest-path .horizon-upstream/Cargo.toml \
+            -p horizon-mod-package \
+            --example pack_native_hmod \
+            -- "${STAGE}" "${STAGE}/target/horizon-mod/${MOD_ID}.hmod" 2>&1 | tee mod-native-pack.log
+          if grep -Eq 'warning: `mod-hzn_voice`|warning: `pack_native_hmod`' mod-native-pack.log; then
+            echo "::error::Compiler warnings detected while packing native .hmod"
             exit 1
           fi
 
