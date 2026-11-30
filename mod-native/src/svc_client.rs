@@ -315,6 +315,14 @@ impl Drop for SvcClient {
     }
 }
 
+struct UdpSpawnSpec {
+    secret: SvcSecretData,
+    target: (String, u16),
+    compat: i32,
+    cipher: SvcCipherMode,
+    session_gen: u64,
+}
+
 impl SvcClient {
     pub fn new(audio_enabled: bool) -> Self {
         Self {
@@ -504,7 +512,7 @@ impl SvcClient {
     }
 
     pub fn on_server_plugin_payload(&self, channel: &str, data: &[u8]) {
-        let mut spawn_info: Option<(SvcSecretData, (String, u16), i32, SvcCipherMode, u64)> = None;
+        let mut spawn_info: Option<UdpSpawnSpec> = None;
         {
             let Ok(mut st) = self.state.lock() else {
                 return;
@@ -531,13 +539,13 @@ impl SvcClient {
                         st.secret_data = Some(parsed.clone());
                         st.voice_target = Some(target.clone());
                         st.sync_own_state();
-                        spawn_info = Some((
-                            parsed,
+                        spawn_info = Some(UdpSpawnSpec {
+                            secret: parsed,
                             target,
-                            ver,
-                            st.cipher_mode,
-                            st.session_gen,
-                        ));
+                            compat: ver,
+                            cipher: st.cipher_mode,
+                            session_gen: st.session_gen,
+                        });
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -650,8 +658,8 @@ impl SvcClient {
             }
         }
 
-        if let Some((secret, target, compat, cipher, sgen)) = spawn_info {
-            self.start_udp_worker(secret, target, compat, cipher, sgen);
+        if let Some(spec) = spawn_info {
+            self.start_udp_worker(spec.secret, spec.target, spec.compat, spec.cipher, spec.session_gen);
         }
     }
 
@@ -691,7 +699,7 @@ impl SvcClient {
     }
 
     pub fn tick_timers_and_drain(&self) -> Vec<(String, Vec<u8>)> {
-        let mut spawn_info: Option<(SvcSecretData, (String, u16), i32, SvcCipherMode, u64)> = None;
+        let mut spawn_info: Option<UdpSpawnSpec> = None;
         let drained = {
             let Ok(mut st) = self.state.lock() else {
                 return Vec::new();
@@ -734,21 +742,21 @@ impl SvcClient {
                     st.queue_request_secret(ver);
                 }
                 if let (Some(secret), Some(target)) = (st.secret_data.clone(), st.voice_target.clone()) {
-                    spawn_info = Some((
+                    spawn_info = Some(UdpSpawnSpec {
                         secret,
                         target,
-                        st.compat_version,
-                        st.cipher_mode,
-                        st.session_gen,
-                    ));
+                        compat: st.compat_version,
+                        cipher: st.cipher_mode,
+                        session_gen: st.session_gen,
+                    });
                 }
             }
 
             st.outgoing_plugins.drain(..).collect()
         };
 
-        if let Some((secret, target, compat, cipher, sgen)) = spawn_info {
-            self.start_udp_worker(secret, target, compat, cipher, sgen);
+        if let Some(spec) = spawn_info {
+            self.start_udp_worker(spec.secret, spec.target, spec.compat, spec.cipher, spec.session_gen);
         }
         drained
     }

@@ -368,19 +368,26 @@ impl AudioEngine {
             if st.control.deafened || st.control.disabled {
                 return;
             }
-            if !st.channels.contains_key(&frame.channel_id) {
-                match JitterChannel::new(frame.sender_uuid, frame.kind) {
-                    Ok(ch) => {
-                        st.channels.insert(frame.channel_id, ch);
-                    }
-                    Err(err) => {
-                        st.last_audio_error = Some(err);
-                        return;
+            let init_err = match st.channels.entry(frame.channel_id) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry
+                        .get_mut()
+                        .push(frame.sequence, frame.opus_data, frame.kind);
+                    None
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    match JitterChannel::new(frame.sender_uuid, frame.kind) {
+                        Ok(mut ch) => {
+                            ch.push(frame.sequence, frame.opus_data, frame.kind);
+                            entry.insert(ch);
+                            None
+                        }
+                        Err(err) => Some(err),
                     }
                 }
-            }
-            if let Some(ch) = st.channels.get_mut(&frame.channel_id) {
-                ch.push(frame.sequence, frame.opus_data, frame.kind);
+            };
+            if let Some(err) = init_err {
+                st.last_audio_error = Some(err);
             }
         }
     }

@@ -205,7 +205,7 @@ impl ByteWriter {
         }
         let bytes = s.as_bytes();
         if bytes.len() > max_chars.saturating_mul(3) {
-            return Err(format!("Encoded string exceeds byte limit"));
+            return Err("Encoded string exceeds byte limit".to_owned());
         }
         Ok(self.write_varint(bytes.len() as i32).write_bytes(bytes))
     }

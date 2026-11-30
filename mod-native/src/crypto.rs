@@ -179,13 +179,13 @@ pub fn decrypt_aes_128_cbc(key: &[u8; 16], payload: &[u8]) -> Result<Vec<u8>, St
 
     let body = &payload[CBC_IV_LEN..];
     let mut out = Vec::with_capacity(body.len());
-    for chunk in body.chunks_exact(16) {
-        let mut ga = *GenericArray::from_slice(chunk);
+    for chunk in body.as_chunks::<16>().0 {
+        let mut ga = GenericArray::from(*chunk);
         cipher.decrypt_block(&mut ga);
         for i in 0..16 {
             out.push(ga[i] ^ prev[i]);
         }
-        prev.copy_from_slice(chunk);
+        prev = *chunk;
     }
 
     let pad = *out.last().ok_or_else(|| "Empty CBC plaintext".to_owned())? as usize;
