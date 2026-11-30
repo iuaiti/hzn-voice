@@ -417,7 +417,7 @@ mod tests {
             assert!(!rects.is_empty());
             assert!(rgb <= 0x00FF_FFFF, "rgb tint must fit 24-bit color: {rgb:#x}");
             for [x0, y0, x1, y1] in rects {
-                assert!(x0 < x1 && y0 < y1, "invalid rect bounds: {[x0, y0, x1, y1]}");
+                assert!(x0 < x1 && y0 < y1, "invalid rect bounds: {:?}", [x0, y0, x1, y1]);
             }
         }
     }
