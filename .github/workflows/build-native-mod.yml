@@ -1,0 +1,254 @@
+name: Build Native HMod (.hmod)
+
+on:
+  push:
+    branches: [native]
+  pull_request:
+    branches: [native]
+  workflow_dispatch:
+    inputs:
+      horizon_ref:
+        description: "rdbtCVS/horizon commit SHA or branch to build against"
+        required: false
+        default: "f1bb66f353cf67f2aa4665293fc75c8d91186fc7"
+
+env:
+  MOD_ID: hzn_voice
+  HORIZON_REPO: https://github.com/rdbtCVS/horizon.git
+  DEFAULT_HORIZON_REF: f1bb66f353cf67f2aa4665293fc75c8d91186fc7
+
+jobs:
+  build-native-mod:
+    name: Verify, Test & Pack Native hzn_voice.hmod
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Horizon revision
+        id: hzn
+        run: |
+          REF="${{ github.event.inputs.horizon_ref || env.DEFAULT_HORIZON_REF }}"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Clone rdbtCVS/horizon at pinned revision
+        run: |
+          rm -rf .horizon-upstream
+          git init -b main .horizon-upstream
+          git -C .horizon-upstream remote add origin "${HORIZON_REPO}"
+          git -C .horizon-upstream fetch --depth 1 origin "${{ steps.hzn.outputs.ref }}"
+          git -C .horizon-upstream checkout FETCH_HEAD
+          RUST_VER="$(tr -d '\r\n ' < .horizon-upstream/tools/ci/rust-version)"
+          echo "RUST_VERSION=${RUST_VER}" >> "$GITHUB_ENV"
+          echo "Pinned Rust toolchain from Horizon: ${RUST_VER}"
+
+      - name: Install Rust toolchain (${{ env.RUST_VERSION }}) with clippy, rustfmt & win64 check target
+        run: |
+          rustup toolchain install "${RUST_VERSION}" --profile minimal --component clippy,rustfmt --target x86_64-pc-windows-gnu
+          rustup override set "${RUST_VERSION}"
+
+      - name: Cache Horizon cargo-horizon-mod & target artifacts
+        uses: actions/cache@v6
+        with:
+          path: |
+            .horizon-upstream/target
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-hzn-native-${{ steps.hzn.outputs.ref }}-${{ env.RUST_VERSION }}-${{ hashFiles('mod-native/Cargo.toml', 'mod-native/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-hzn-native-${{ steps.hzn.outputs.ref }}-${{ env.RUST_VERSION }}-
+
+      - name: Validate mod-native Cargo.lock against Horizon Cargo.lock & inert Cargo metadata
+        run: |
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          cargo_toml = tomllib.loads(Path("mod-native/Cargo.toml").read_text(encoding="utf-8"))
+          assert "workspace" not in cargo_toml, "mod-native Cargo.toml must not declare [workspace]"
+          assert "patch" not in cargo_toml, "mod-native Cargo.toml must not declare [patch]"
+          assert "replace" not in cargo_toml, "mod-native Cargo.toml must not declare [replace]"
+          assert "features" not in cargo_toml, "mod-native Cargo.toml must not declare [features]"
+          assert not Path("mod-native/build.rs").exists(), "mod-native must not have build.rs"
+          api_dep = cargo_toml["dependencies"]["horizon-mod-api"]
+          assert api_dep == {"path": ".horizon/sdk/api/crates/horizon-mod-api"}, f"Bad SDK dep: {api_dep}"
+
+          mod_lock = tomllib.loads(Path("mod-native/Cargo.lock").read_text(encoding="utf-8"))
+          hzn_lock = tomllib.loads(Path(".horizon-upstream/Cargo.lock").read_text(encoding="utf-8"))
+          hzn_map = {(p["name"], p["version"]): p for p in hzn_lock["package"]}
+
+          by_name = {}
+          for p in mod_lock["package"]:
+              by_name.setdefault(p["name"], []).append(p)
+              if "source" in p:
+                  key = (p["name"], p["version"])
+                  assert key in hzn_map, f"Package {key} missing from Horizon Cargo.lock"
+                  orig = hzn_map[key]
+                  assert p["source"] == orig["source"], f"Source mismatch for {key}"
+                  assert p.get("checksum") == orig.get("checksum"), f"Checksum mismatch for {key}"
+                  assert "links" not in orig, f"Package {key} must not claim a native links library"
+                  orig_deps = {d.split()[0] for d in orig.get("dependencies", [])}
+                  mod_deps = {d.split()[0] for d in p.get("dependencies", [])}
+                  assert mod_deps.issubset(orig_deps), f"Extra edges in {key}: {mod_deps - orig_deps}"
+
+          for p in mod_lock["package"]:
+              for d in p.get("dependencies", []):
+                  parts = d.split()
+                  matches = [
+                      m for m in by_name.get(parts[0], [])
+                      if len(parts) < 2 or m["version"] == parts[1]
+                  ]
+                  assert len(matches) == 1, f"Dependency {d!r} in {p['name']} resolved {len(matches)} times"
+          print("Validated mod-native/Cargo.lock cleanly against Horizon Cargo.lock.")
+          PY
+
+          # Verify Cargo --locked accepts mod-native/Cargo.lock on an inert SDK-stripped copy (like horizon-launcher native-lock)
+          INERT="$(mktemp -d)"
+          python3 - <<PY
+          import re
+          from pathlib import Path
+          txt = Path("mod-native/Cargo.toml").read_text(encoding="utf-8")
+          txt = re.sub(r'^horizon-mod-api\s*=.*\n', '', txt, flags=re.MULTILINE)
+          txt += '\n[workspace]\n[lib]\npath = "inert.rs"\n'
+          Path("${INERT}/Cargo.toml").write_text(txt, encoding="utf-8")
+          Path("${INERT}/Cargo.lock").write_text(Path("mod-native/Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
+          Path("${INERT}/inert.rs").write_text("", encoding="utf-8")
+          PY
+          cargo +${RUST_VERSION} metadata --manifest-path "${INERT}/Cargo.toml" --locked --format-version 1 > /dev/null
+          cargo +${RUST_VERSION} fetch --manifest-path "${INERT}/Cargo.toml" --locked
+          rm -rf "${INERT}"
+
+      - name: Build cargo-horizon-mod from Horizon upstream
+        run: |
+          cargo +${RUST_VERSION} build --release \
+            --manifest-path .horizon-upstream/Cargo.toml \
+            -p cargo-horizon-mod
+
+      - name: Stage test workspace for mod-native clippy & unit tests
+        run: |
+          STAGE=".horizon-upstream/.mod-native-test"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          cp -R mod-native/Cargo.toml mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path(".horizon-upstream/.mod-native-test/Cargo.toml")
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace(
+              '.horizon/sdk/api/crates/horizon-mod-api',
+              '../crates/horizon-mod-api',
+          )
+          txt += "\n[workspace]\n"
+          p.write_text(txt, encoding="utf-8")
+          PY
+
+      - name: Run clippy with -D warnings (mod-native)
+        run: |
+          set -o pipefail
+          cargo +${RUST_VERSION} clippy \
+            --manifest-path .horizon-upstream/.mod-native-test/Cargo.toml \
+            --all-targets -- -D warnings 2>&1 | tee mod-native-clippy.log
+          if grep -Fq 'warning: `mod-hzn_voice`' mod-native-clippy.log; then
+            echo "::error::Compiler warnings detected in mod-native clippy"
+            exit 1
+          fi
+
+      - name: Run pure-Rust & localhost UDP integration tests (mod-native)
+        run: |
+          set -o pipefail
+          cargo +${RUST_VERSION} test \
+            --manifest-path .horizon-upstream/.mod-native-test/Cargo.toml \
+            --lib 2>&1 | tee mod-native-test.log
+          if grep -Fq 'warning: `mod-hzn_voice`' mod-native-test.log; then
+            echo "::error::Compiler warnings detected in mod-native tests"
+            exit 1
+          fi
+
+      - name: Cross-check Windows audio backend (x86_64-pc-windows-gnu)
+        run: |
+          rustc +${RUST_VERSION} \
+            --crate-type lib \
+            --crate-name audio_backend_win_check \
+            --edition 2024 \
+            --target x86_64-pc-windows-gnu \
+            -D warnings \
+            -o /tmp/libaudio_backend_win.rlib \
+            mod-native/src/audio_backend.rs
+          rm -f /tmp/libaudio_backend_win.rlib
+
+      - name: Stage unmodified native .hmod project & pack via cargo horizon-mod build
+        run: |
+          set -o pipefail
+          STAGE=".horizon-upstream/.mod-native-pack"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+          cp -R mod-native/Cargo.toml mod-native/Cargo.lock mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
+          export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
+          cd "${STAGE}"
+          cargo horizon-mod build 2>&1 | tee ../../mod-native-pack.log
+          if grep -Fq 'warning: `mod-hzn_voice`' ../../mod-native-pack.log; then
+            echo "::error::Compiler warnings detected in cargo horizon-mod build"
+            exit 1
+          fi
+
+      - name: Validate native .hmod package via cargo horizon-mod check & zip inspection
+        run: |
+          export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
+          HMOD=".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod"
+          test -f "${HMOD}"
+          cargo horizon-mod check "${HMOD}" --json | tee check-report.json
+          python3 - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+
+          payload = json.load(open("check-report.json", "r", encoding="utf-8"))
+          assert payload.get("ok") is True, f"Check failed: {payload}"
+          report = payload.get("report", payload)
+          assert report.get("kind") == "nativemod", f"Expected nativemod, got: {payload}"
+          assert report.get("id") == "hzn_voice", f"Unexpected id: {payload}"
+          assert report.get("version") == "0.2.0", f"Unexpected version: {payload}"
+          assert report.get("api") == "native-1/f1bb66f353cf67f2aa4665293fc75c8d91186fc7/e59da9094f0c2fdda6c627fe9eff22dec6a906f0", f"Unexpected api: {payload}"
+          assert report.get("wasm") is False, f"Expected wasm=false, got: {payload}"
+
+          hmod = Path(".horizon-upstream/.mod-native-pack/target/horizon-mod/hzn_voice.hmod")
+          with zipfile.ZipFile(hmod, "r") as zf:
+              names = set(zf.namelist())
+              required = {
+                  "horizon-mod.toml",
+                  "Cargo.toml",
+                  "Cargo.lock",
+                  "icon.png",
+                  "assets/hzn_voice/lang/en_us.json",
+                  "src/lib.rs",
+                  "src/audio_backend.rs",
+                  "src/audio_engine.rs",
+                  "src/svc_client.rs",
+                  "src/svc_packets.rs",
+                  "src/crypto.rs",
+                  "src/spatial.rs",
+                  "src/state.rs",
+                  "src/hud.rs",
+                  "src/wire.rs",
+              }
+              missing = required - names
+              assert not missing, f"Missing entries in .hmod: {missing}"
+              assert not any(n.startswith(("target/", ".horizon/", ".git/")) or n == "mod.wasm" for n in names), f"Unexpected entries: {names}"
+              cargo_txt = zf.read("Cargo.toml").decode("utf-8")
+              assert '.horizon/sdk/api/crates/horizon-mod-api' in cargo_txt, cargo_txt
+          print("Verified native .hmod package:", json.dumps(payload, indent=2))
+          PY
+
+      - name: Collect native .hmod artifacts and SHA256
+        run: |
+          mkdir -p dist-native-mod
+          MOD_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("mod-native/horizon-mod.toml","rb"))["version"])')"
+          cp ".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}.hmod"
+          cp ".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}-native-${MOD_VER}.hmod"
+          (cd dist-native-mod && sha256sum *.hmod > SHA256SUMS-native-mod.txt)
+          ls -lh dist-native-mod/
+
+      - name: Upload native .hmod build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hzn-voice-native-hmod
+          path: dist-native-mod/

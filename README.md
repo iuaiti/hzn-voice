@@ -1,74 +1,43 @@
-# hzn-voice
+# hzn-voice (`native` Branch — Experimental Full-Native `.hmod`)
 
-Companion-based dual-protocol proximity voice chat client, Horizon WASM mod (`hzn_voice.hmod`), and reference `HZN1` voice server for **Horizon Rust** (Minecraft Java Edition `26.3`, protocol `777`).
-
+> **Experimental `native` Branch:** Single-file full native Horizon Rust mod (`mod-native/` -> `hzn_voice.hmod`) with **zero Node.js Companion**, **zero local proxy**, and **zero File IPC**.
+>
+> Looking for the stable WASM + Companion edition? Switch back to the [`main`](../../tree/main) branch (`v0.1.5`).
+>
 > **Independent Clean-Room Project:** `hzn-voice` is not affiliated with or endorsed by Simple Voice Chat or Max Henkel. It contains no source code or assets from Simple Voice Chat.
 
 ---
 
-## Features
+## How the Full-Native Branch Works
 
-- **Bundled Node.js Companion (No Node.js install required):** GitHub Actions packages the official Node.js `v22.23.5` runtime, bundled JS (`esbuild`), `opusscript` WebAssembly `libopus`, and native `hzn-audio-io` (`cpal` WASAPI/PipeWire/ALSA) into portable `.tar.gz` / `.zip` releases.
-- **Dual Protocol Support (Shared 48 kHz Opus Audio Engine):**
-  - **SVC Adapter (Primary):** Interoperable with vanilla Simple Voice Chat servers (auto-negotiates **compat v21 / `2.7.x`**, **compat v20 / `2.6.x`**, and **compat v18 / `2.5.x`** via `minecraft:register`), AES-128-GCM (v20/v21) & AES-128-CBC (v18), UDP handshake (`0x05 -> 0x06 -> 0x09 -> 0x0A`), keep-alives, proximity/group/location audio, whisper, and group management.
-  - **HZN Voice Protocol (`HZN1`):** X25519 ephemeral key agreement + HKDF-SHA256 + AES-256-GCM (header-authenticated AAD + 64-packet sliding anti-replay window) + `hzn-voice-server`.
-- **Minecraft 26.3 (Protocol `777`) Proxy & Zero Re-Login:**
-  - Transparent pass-through framing proxy (`127.0.0.1:25566`) forwarding gameplay packets unmodified.
-  - **Offline / LAN servers:** Intercepts `voicechat:*` and in-band `hzn_voice:ipc` directly (stripping IPC frames before upstream).
-  - **`online-mode=true` servers:** Switches automatically to raw TCP passthrough upon observing `login.hello` (Encryption Request) so Horizon authenticates with Mojang natively (no second Minecraft login), while `hzn_voice.hmod` exchanges `voicechat:*` control payloads and 3D spatial updates via zero-`fsync` `Host::set_setting` outbox (`horizon-mods/.horizon-mod-data/hzn_voice/ipc_outbox`) + `data_files()` inbox (`companion_to_mod.json`).
-- **Audio Engine:** 48 kHz mono Opus encode/decode, Voice Activity Detection (default `VAD` with `-45 dBFS` threshold + holdover), Push-to-Talk (`Caps Lock` default hold/toggle), in-game `Mode: VAD / PTT` switch (`V` Voice Menu), mic gain, mute, deafen, mic test loopback, per-speaker jitter buffer with concealment, and 3D distance attenuation + constant-power stereo panning.
-- **Horizon WASM Mod (`mod-wasm/`):** Keybinds (`V` Menu, `Caps Lock` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen), Voice HUD, active group panel (F3-aware), 3D speaker name tag icons, and interactive Voice Menu.
+Everything runs natively inside Horizon Rust as a single source-packaged `.hmod` built by **Horizon Launcher** (or `horizon-launcher native-build`) against pinned Horizon commit `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`:
 
----
-
-## Quick Start (Release Artifacts)
-
-Download from **GitHub Releases** (built completely on GitHub Actions):
-1. `hzn_voice.hmod` — place inside your Horizon instance's `horizon-mods/` folder.
-2. `hzn-voice-companion-<platform>.tar.gz` or `.zip` — extract anywhere (includes bundled Node.js runtime).
-
-### Running the Companion
-
-**Via local Minecraft proxy (recommended for offline/AuthMe/LAN servers — zero-`fsync` in-band IPC + 10 Hz 3D positional audio):**
-```sh
-./hzn-voice --target=your.mc.server:25565 --listen=127.0.0.1:25566
-```
-Then connect Horizon Rust to `127.0.0.1:25566`.
-
-**Online-mode server (or direct connection using Horizon data-file IPC):**
-```sh
-./hzn-voice --target=play.example.com:25565 --horizon-dir=/path/to/horizon
-```
-
-- **Switching Mic Activation (`VAD` vs `PTT`):** Voice Activity Detection (`vad`) is enabled by default so you can speak immediately. Press `V` in-game and click `Mode: VAD` / `Mode: PTT` (or pass `--activation=ptt` on the Companion CLI, default PTT key `Caps Lock`).
-
-**HZN Voice Protocol (`HZN1`) mode + server:**
-```sh
-# Server
-./hzn-voice-server --host=0.0.0.0 --http-port=24455 --udp-port=24455 --secret=my-secret
-
-# Client Companion
-./hzn-voice --protocol=hzn --hzn-server=http://voice.example.com:24455 --hzn-secret=my-secret
-```
+- **Direct Plugin Channel Handshake (`mod_api::Hooks`):** Handles `minecraft:register` + `voicechat:*` directly inside `client_packet` / `send_packet` without any proxy or file relay, plus clean session reset when switching Velocity/BungeeCord sub-servers (`minecraft:login`).
+- **Built-in Encrypted UDP Transport (`aes` + `getrandom`):** Clean-room NIST SP 800-38D AES-128-GCM (SVC compat **v21 / `2.7.x`** & **v20 / `2.6.x`**) and AES-128-CBC + PKCS#7 (SVC compat **v18 / `2.5.x`**), UDP keep-alives, auto reconnect, and `voice_host` IPv4/IPv6 resolution.
+- **Pure-Rust 48 kHz Opus Codec (`rusty-opus`):** Shared Horizon-locked `rusty-opus 1.0.2` (zero C build tools required), per-speaker jitter buffer with packet-loss concealment (PLC), Voice Activity Detection (`VAD`), Push-to-Talk (`PTT`), whisper, mic test loopback, and 3D proximity stereo panning.
+- **Runtime-Loaded OS Audio I/O (`audio_backend.rs`):**
+  - **Linux:** PulseAudio Simple (`libpulse-simple.so.0`, native PipeWire-Pulse & PulseAudio) with automatic ALSA (`libasound.so.2`) fallback.
+  - **Windows:** WinMM (`winmm.dll`) multi-buffered 48 kHz capture & playback.
+- **In-Game Controls & UI:** `V` Voice Menu (with native backend status, live mic level bar, VAD threshold marker, and group creation/join/leave), `Caps Lock` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen, HUD badge, active group panel, and 3D speaker name tag icons.
 
 ---
 
-## Known Technical Limitations
+## Installing & Testing on Horizon
 
-1. **`minecraft-protocol` & MC 26.3 (`777`):** `minecraft-protocol@1.68.0` supports up to MC `26.1`. Therefore `hzn-voice` implements a dedicated MC `26.3` (protocol `777`) framing & pass-through proxy (`packages/companion/src/proxy/`) verified against `horizon-protocol/src/ids.rs`.
-2. **Online-Mode Encryption (`AES/CFB8`):** A TCP proxy cannot decrypt `online-mode=true` traffic without player session tokens (which would force a second login). `hzn-voice` switches to raw passthrough on `login.hello` and routes `voicechat:*` plugin messages through `hzn_voice.hmod` + `data_files()` IPC instead.
-3. **Horizon Host Companion/IPC Capability:** Horizon `api = "0.2"` (`f1bb66f`) only exposes `capabilities = ["registries"]` and does not yet allow Horizon Host to spawn companions or provide socket/pipe IPC directly to WASM mods. See [docs/HORIZON_HOST_RFC.md](docs/HORIZON_HOST_RFC.md) for the exact host capability proposal.
-4. **Windows ARM64 Smoke Test:** `build-companion.yml` cross-compiles `hzn-audio-io` for `aarch64-pc-windows-msvc` and bundles the official `win-arm64` Node.js runtime; runtime execution tests run on native `linux-x64`, `linux-arm64`, and `windows-x64` runners.
+**All CI checks and `.hmod` packaging run exclusively on GitHub Actions** (`.github/workflows/build-native-mod.yml`).
+
+1. Download `hzn_voice.hmod` (or `hzn_voice-native-0.2.0.hmod`) from the **`hzn-voice-native-hmod`** GitHub Actions workflow artifact on branch `native`.
+2. Remove any older WASM `hzn_voice-*.hmod` from your Horizon `horizon-mods/` folder and place the native `hzn_voice.hmod` there.
+3. Ensure your Horizon Launcher instance allows native code (`--trust-native-code` / enable native mods in **Settings > Storage**), click **Build** in Horizon Launcher (against commit `f1bb66f`), and launch the game!
+   - You do **not** need to run Companion or connect to `127.0.0.1:25566` anymore — connect directly to any Minecraft `26.3` server!
 
 ---
 
-## Development & CI/CD
+## Technical Notes
 
-**All production builds, `.hmod` compilation, and releases run on GitHub Actions** (never commit build binaries):
-- `.github/workflows/ci.yml` — ESLint, TypeScript typecheck, Node unit/E2E tests, Rust `fmt`/`clippy`/`test`.
-- `.github/workflows/build-companion.yml` — Portable Companion archives (`linux-x64`, `linux-arm64`, `windows-x64`, `windows-arm64`) with SHA256-verified Node.js `v22.23.5` runtime.
-- `.github/workflows/build-mod.yml` — Builds `hzn_voice.hmod` against pinned `rdbtCVS/horizon` (`f1bb66f353cf67f2aa4665293fc75c8d91186fc7`) and validates via `cargo horizon-mod check --json`.
-- `.github/workflows/release.yml` — Triggered on `v*` tags to run CI, build all platforms + `.hmod`, generate `SHA256SUMS.txt`, and publish a GitHub Release.
+- **Dependency Safety:** `mod-native/Cargo.lock` pins only crates already in Horizon `f1bb66f`'s lockfile (`rusty-opus 1.0.2`, `aes 0.8.4`, `getrandom 0.3.4`, and `libc 0.2.190` on Linux) with zero native `links` collisions (`registry_inventory.rs` safe).
+- **Audio Library Runtime Requirement on Linux:** Uses system `libpulse-simple.so.0` (standard on Ubuntu/PipeWire/PulseAudio desktops) or `libasound.so.2` at runtime without needing `-dev` packages or `alsa-sys`.
+- **Single-Commit Native ABI:** As a `[native]` Horizon mod targeting `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`, update `[native] horizon` when migrating to a newer Horizon Nightly build (`v0.1.5` WASM remains on `main`).
 
 ---
 
