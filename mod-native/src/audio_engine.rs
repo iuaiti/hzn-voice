@@ -18,7 +18,7 @@ const MAX_JITTER_BUFFER_FRAMES: usize = 8;
 const TARGET_PLAYOUT_DELAY_FRAMES: usize = 2;
 const MAX_PLC_FRAMES: u8 = 5;
 const CHANNEL_IDLE_EVICT: Duration = Duration::from_secs(3);
-const TALKING_HOLD: Duration = Duration::from_millis(300);
+const TALKING_HOLD: Duration = Duration::from_millis(450);
 const PLAYBACK_SLEEP_MS: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +97,7 @@ pub struct AudioTelemetry {
     pub whispering: bool,
     pub mic_level_db: f32,
     pub talking_uuids: Vec<String>,
+    pub whispering_uuids: Vec<String>,
     pub backend_name: String,
     pub last_audio_error: Option<String>,
 }
@@ -108,6 +109,7 @@ impl Default for AudioTelemetry {
             whispering: false,
             mic_level_db: -96.0,
             talking_uuids: Vec::new(),
+            whispering_uuids: Vec::new(),
             backend_name: "Native".to_owned(),
             last_audio_error: None,
         }
@@ -242,6 +244,7 @@ struct SharedAudioState {
     channels: HashMap<u128, JitterChannel>,
     loopback_queue: VecDeque<[f32; FRAME_SAMPLES]>,
     talking_until: HashMap<u128, Instant>,
+    talking_whisper: HashMap<u128, bool>,
     transmitting: bool,
     whispering: bool,
     mic_level_db: f32,
@@ -258,6 +261,7 @@ impl Default for SharedAudioState {
             channels: HashMap::new(),
             loopback_queue: VecDeque::with_capacity(8),
             talking_until: HashMap::new(),
+            talking_whisper: HashMap::new(),
             transmitting: false,
             whispering: false,
             mic_level_db: -96.0,
@@ -345,6 +349,7 @@ impl AudioEngine {
             st.channels.clear();
             st.loopback_queue.clear();
             st.talking_until.clear();
+            st.talking_whisper.clear();
             st.transmitting = false;
             st.whispering = false;
             st.mic_level_db = -96.0;
@@ -367,6 +372,14 @@ impl AudioEngine {
         if let Ok(mut st) = self.shared.lock() {
             if st.control.deafened || st.control.disabled {
                 return;
+            }
+            if !frame.opus_data.is_empty() {
+                st.talking_until
+                    .insert(frame.sender_uuid, Instant::now() + TALKING_HOLD);
+                st.talking_whisper.insert(
+                    frame.sender_uuid,
+                    matches!(frame.kind, SoundKind::Player { whispering: true, .. }),
+                );
             }
             let init_err = match st.channels.entry(frame.channel_id) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -396,6 +409,7 @@ impl AudioEngine {
         if let Ok(mut st) = self.shared.lock() {
             st.channels.clear();
             st.talking_until.clear();
+            st.talking_whisper.clear();
             st.loopback_queue.clear();
         }
     }
@@ -406,9 +420,19 @@ impl AudioEngine {
         };
         let now = Instant::now();
         st.talking_until.retain(|_, until| *until > now);
+        let active_keys: Vec<u128> = st.talking_until.keys().copied().collect();
+        st.talking_whisper.retain(|u, _| active_keys.contains(u));
+
         let mut talking_uuids: Vec<String> =
-            st.talking_until.keys().map(|&u| format_uuid(u)).collect();
+            active_keys.iter().map(|&u| format_uuid(u)).collect();
         talking_uuids.sort();
+
+        let mut whispering_uuids: Vec<String> = active_keys
+            .iter()
+            .filter(|u| st.talking_whisper.get(u).copied().unwrap_or(false))
+            .map(|&u| format_uuid(u))
+            .collect();
+        whispering_uuids.sort();
 
         let backend_name = match (st.capture_backend, st.playback_backend) {
             (Some(c), Some(p)) if c == p => c.to_owned(),
@@ -423,6 +447,7 @@ impl AudioEngine {
             whispering: st.whispering,
             mic_level_db: st.mic_level_db,
             talking_uuids,
+            whispering_uuids,
             backend_name,
             last_audio_error: st.last_audio_error.clone(),
         }
@@ -626,7 +651,7 @@ fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>
                 .retain(|_, ch| now.duration_since(ch.last_packet_at) < CHANNEL_IDLE_EVICT);
 
             if !deaf_or_off {
-                let mut newly_talking: Vec<u128> = Vec::new();
+                let mut newly_talking: Vec<(u128, bool)> = Vec::new();
                 for ch in st.channels.values_mut() {
                     if let Some((is_real, kind)) = ch.pop_frame(&mut mono_buf) {
                         let [left_gain, right_gain] = match kind {
@@ -667,12 +692,15 @@ fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>
                             }
                         }
                         if is_real {
-                            newly_talking.push(ch.sender_uuid);
+                            let is_whisper =
+                                matches!(kind, SoundKind::Player { whispering: true, .. });
+                            newly_talking.push((ch.sender_uuid, is_whisper));
                         }
                     }
                 }
-                for uuid in newly_talking {
+                for (uuid, is_whisper) in newly_talking {
                     st.talking_until.insert(uuid, now + TALKING_HOLD);
+                    st.talking_whisper.insert(uuid, is_whisper);
                 }
                 if let Some(loop_pcm) = st.loopback_queue.pop_front() {
                     for (i, &s) in loop_pcm.iter().enumerate() {

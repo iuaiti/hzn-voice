@@ -2,15 +2,16 @@ name: Build Native HMod (.hmod)
 
 on:
   push:
-    branches: [native]
+    branches: [main, master]
   pull_request:
-    branches: [native]
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       horizon_ref:
         description: "rdbtCVS/horizon commit SHA or branch to build against"
         required: false
         default: "f1bb66f353cf67f2aa4665293fc75c8d91186fc7"
+  workflow_call:
 
 env:
   MOD_ID: hzn_voice
@@ -247,7 +248,7 @@ jobs:
           report = payload.get("report", payload)
           assert report.get("kind") == "native-mod", f"Expected native-mod, got: {payload}"
           assert report.get("id") == "hzn_voice", f"Unexpected id: {payload}"
-          assert report.get("version") == "0.2.1", f"Unexpected version: {payload}"
+          assert report.get("version") == "0.2.2", f"Unexpected version: {payload}"
           assert report.get("api") == "native-1/f1bb66f353cf67f2aa4665293fc75c8d91186fc7/e59da9094f0c2fdda6c627fe9eff22dec6a906f0", f"Unexpected api: {payload}"
           assert report.get("wasm") is False, f"Expected wasm=false, got: {payload}"
 

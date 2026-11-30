@@ -6,30 +6,36 @@ use mod_api::{Corner, Corners, DrawContext};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagIconKind {
     Talking,
+    Whispering,
     Disabled,
     Disconnected,
 }
 
-/// Returns clean-room speaker/disabled icon rectangles `[x0, y0, x1, y1]` in 16x16 font pixels
-/// centered around `[0, 0]` and an ARGB tint color.
+/// Returns clean-room speaker/disabled icon rectangles `[x0, y0, x1, y1]` in 16x16 Y-up font
+/// pixels (`x0 < x1`, `y0 < y1`) centered around `[0, 0]` and a 24-bit RGB tint color for
+/// `BlockEntityDrawContext::quad`.
 pub fn tag_icon_rects(kind: TagIconKind) -> (Vec<[f32; 4]>, u32) {
     let mut rects = vec![[-5.0, -2.5, -2.5, 2.5], [-2.5, -4.5, 0.5, 4.5]];
     match kind {
         TagIconKind::Talking => {
             rects.push([2.0, -2.5, 3.3, 2.5]);
             rects.push([4.5, -4.5, 5.8, 4.5]);
-            (rects, 0xFF4A_DE80)
+            (rects, 0x4A_DE80)
+        }
+        TagIconKind::Whispering => {
+            rects.push([2.0, -2.5, 3.3, 2.5]);
+            (rects, 0x38_BDF8)
         }
         TagIconKind::Disabled => {
-            rects.push([2.0, -3.5, 3.5, -2.0]);
-            rects.push([3.5, -2.0, 5.0, -0.5]);
-            rects.push([3.5, 0.5, 5.0, 2.0]);
             rects.push([2.0, 2.0, 3.5, 3.5]);
-            (rects, 0xFFF8_7171)
+            rects.push([3.5, 0.5, 5.0, 2.0]);
+            rects.push([3.5, -2.0, 5.0, -0.5]);
+            rects.push([2.0, -3.5, 3.5, -2.0]);
+            (rects, 0xF8_7171)
         }
         TagIconKind::Disconnected => {
             rects.push([2.0, -1.0, 5.0, 1.0]);
-            (rects, 0xFF94_A3B8)
+            (rects, 0x94_A3B8)
         }
     }
 }
@@ -77,6 +83,48 @@ pub fn draw_hud(
         draw.fill([x, y, 2.5, badge_h], accent);
         draw.fill([x + 6.0, y + 6.0, 6.0, 6.0], conn_color);
         draw.text(&text, [x + 16.0, y + 5.0], 0xFFF8_FAFC, true);
+
+        if status.connected && !status.talking_uuids.is_empty() {
+            let mut speakers: Vec<(&str, bool)> = Vec::new();
+            for uuid in &status.talking_uuids {
+                if status
+                    .self_uuid
+                    .as_deref()
+                    .is_some_and(|me| me.eq_ignore_ascii_case(uuid))
+                {
+                    continue;
+                }
+                if let Some(p) = status
+                    .players
+                    .iter()
+                    .find(|p| p.uuid.eq_ignore_ascii_case(uuid))
+                {
+                    let is_whisper = status
+                        .whispering_uuids
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(uuid));
+                    speakers.push((p.name.as_str(), is_whisper));
+                    if speakers.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if !speakers.is_empty() {
+                let mut spk_w = 88.0_f32;
+                for (name, _) in &speakers {
+                    spk_w = spk_w.max(draw.text_width(name) + 20.0);
+                }
+                let spk_h = (speakers.len() as f32) * 12.0 + 6.0;
+                let (sx, sy) = corners.place(Corner::BottomLeft, spk_w, spk_h);
+                draw.fill([sx, sy, spk_w, spk_h], 0xA80F_172A);
+                for (idx, (name, is_whisper)) in speakers.iter().enumerate() {
+                    let row_y = sy + 4.0 + (idx as f32) * 12.0;
+                    let col = if *is_whisper { 0xFF38_BDF8 } else { 0xFF4A_DE80 };
+                    draw.fill([sx + 6.0, row_y + 1.5, 5.0, 5.0], col);
+                    draw.text(name, [sx + 15.0, row_y], col, true);
+                }
+            }
+        }
     }
 
     if top_left_free && let Some(my_group_id) = status.my_group_id.as_deref() {
@@ -351,4 +399,26 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         mouse,
         MenuAction::Close,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_icon_rects_are_valid_ccw_and_24bit_rgb() {
+        for kind in [
+            TagIconKind::Talking,
+            TagIconKind::Whispering,
+            TagIconKind::Disabled,
+            TagIconKind::Disconnected,
+        ] {
+            let (rects, rgb) = tag_icon_rects(kind);
+            assert!(!rects.is_empty());
+            assert!(rgb <= 0x00FF_FFFF, "rgb tint must fit 24-bit color: {rgb:#x}");
+            for [x0, y0, x1, y1] in rects {
+                assert!(x0 < x1 && y0 < y1, "invalid rect bounds: {[x0, y0, x1, y1]}");
+            }
+        }
+    }
 }

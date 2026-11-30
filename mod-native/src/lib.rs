@@ -19,11 +19,11 @@ mod wire;
 
 use audio_engine::{ActivationMode, ControlSnapshot, SpatialSnapshot};
 use mod_api::{
-    ClientHost, ClientPacketEvent, ClientPlayerLoggingOutEvent, ClientTickPostEvent, Corner,
-    Flow, Hooks, HudMode, Identifier, KeyRegistration, Registrar, RegistrationContext,
-    RenderGuiPostEvent, RenderPlayerPostEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent, ServerboundPlayPacket,
-    SettingChangedEvent, SettingSpec,
+    BlockEntityDrawContext, ClientHost, ClientPacketEvent, ClientPlayerLoggingOutEvent,
+    ClientTickPostEvent, Corner, Flow, Hooks, HudMode, Identifier, KeyRegistration, Registrar,
+    RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenCharTypedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
+    ServerboundPlayPacket, SettingChangedEvent, SettingSpec, Text,
 };
 use spatial::{ListenerPose, Vec3};
 use state::{
@@ -36,7 +36,7 @@ use svc_packets::extract_mc_host;
 use wire::encode_custom_payload_body;
 
 const TAG_PIXEL_UNIT: f32 = 0.025;
-const WHITE_TEX: &str = "minecraft:block/white_concrete";
+const WHITE_TEX: &str = "horizon/white";
 
 static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
     enabled: true,
@@ -64,6 +64,7 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
         whispering: false,
         mic_level_db: -96.0,
         talking_uuids: Vec::new(),
+        whispering_uuids: Vec::new(),
         players: Vec::new(),
         groups: Vec::new(),
         my_group_id: None,
@@ -72,6 +73,7 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
         last_notice: None,
     },
     entity_to_uuid: Vec::new(),
+    uuid_to_entity: Vec::new(),
     group_name_input: String::new(),
     group_type_idx: 0,
     close_menu_requested: false,
@@ -167,7 +169,7 @@ fn collect_spatial(
     host: &dyn ClientHost,
     st: &VoiceState,
     camera: Option<&mod_api::Camera>,
-) -> (SpatialSnapshot, Vec<(u32, String)>) {
+) -> (SpatialSnapshot, Vec<(u32, u128, String)>) {
     let listener = camera.map(|cam| ListenerPose {
         x: cam.position[0],
         y: cam.position[1],
@@ -176,7 +178,7 @@ fn collect_spatial(
     });
 
     let mut players_map = HashMap::new();
-    let mut entity_map = Vec::new();
+    let mut resolved = Vec::new();
     let self_uuid = st.status.self_uuid.as_deref();
 
     let mut seen_uuids: Vec<(u128, String)> = st
@@ -192,16 +194,19 @@ fn collect_spatial(
         if self_uuid.is_some_and(|me| me.eq_ignore_ascii_case(&uuid_str)) {
             continue;
         }
-        let Some(player) = host.player(uuid_num) else {
+        let ent_opt = host
+            .player(uuid_num)
+            .map(|p| p.entity())
+            .or_else(|| st.entity_for_uuid(uuid_num).and_then(|id| host.entity(id)));
+        let Some(ent) = ent_opt else {
             continue;
         };
-        let ent = player.entity();
         let Some(pos) = ent.position(host) else {
             continue;
         };
         let height = ent.dimensions(host).map_or(1.8, |d| d[1]);
         let y_mid = pos[1] + height * 0.9;
-        entity_map.push((ent.id(), uuid_str));
+        resolved.push((ent.id(), uuid_num, uuid_str));
         players_map.insert(
             uuid_num,
             Vec3 {
@@ -217,8 +222,19 @@ fn collect_spatial(
             listener,
             players: players_map,
         },
-        entity_map,
+        resolved,
     )
+}
+
+fn draw_billboard_rect(draw: &mut dyn BlockEntityDrawContext, rect: [f32; 4], z: f32, rgb: u32) {
+    let [x0, y0, x1, y1] = rect;
+    let corners = [
+        [x0 * TAG_PIXEL_UNIT, y1 * TAG_PIXEL_UNIT, z],
+        [x0 * TAG_PIXEL_UNIT, y0 * TAG_PIXEL_UNIT, z],
+        [x1 * TAG_PIXEL_UNIT, y0 * TAG_PIXEL_UNIT, z],
+        [x1 * TAG_PIXEL_UNIT, y1 * TAG_PIXEL_UNIT, z],
+    ];
+    let _ = draw.quad(WHITE_TEX, corners, [0.0, 0.0, 16.0, 16.0], rgb);
 }
 
 #[derive(Default)]
@@ -448,8 +464,10 @@ impl Hooks for HznVoiceNativeMod {
             }
             push_control_to_svc(st);
 
-            let (snap, ent_map) = collect_spatial(host, st, camera.as_ref());
-            st.entity_to_uuid = ent_map;
+            let (snap, resolved) = collect_spatial(host, st, camera.as_ref());
+            for (ent_id, uuid_num, uuid_str) in resolved {
+                st.remember_player_entity(ent_id, uuid_num, uuid_str);
+            }
             snap
         });
 
@@ -488,7 +506,7 @@ impl Hooks for HznVoiceNativeMod {
     }
 
     fn render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
-        if event.who.local || !host.on(MOD_ID) {
+        if !host.on(MOD_ID) {
             return;
         }
         let Some(camera) = host.camera() else {
@@ -499,50 +517,72 @@ impl Hooks for HznVoiceNativeMod {
             if !st.nametag_icons || !st.status.connected {
                 return None;
             }
-            let uuid = st.entity_uuid(event.player.id)?;
-            if st.is_talking(uuid) {
-                Some(hud::TagIconKind::Talking)
-            } else if let Some(p) = st.status.players.iter().find(|p| p.uuid == uuid) {
-                if p.disabled {
-                    Some(hud::TagIconKind::Disabled)
-                } else if p.disconnected {
-                    Some(hud::TagIconKind::Disconnected)
-                } else {
-                    None
+            if event.who.local {
+                if !st.status.transmitting {
+                    return None;
                 }
-            } else {
-                None
+                return Some(if st.whispering || st.status.whispering {
+                    hud::TagIconKind::Whispering
+                } else {
+                    hud::TagIconKind::Talking
+                });
             }
+            st.resolve_player_for_render(event.player.id, event.who.name)
         });
         let Some(kind) = icon else {
             return;
         };
 
-        let (rects, argb) = hud::tag_icon_rects(kind);
-        let name_w = host
-            .text_width(&mod_api::Text::literal(event.who.name))
-            .map_or(event.who.name.len() as f32 * 6.0, |w| w as f32);
+        let (rects, rgb) = hud::tag_icon_rects(kind);
         let height = if event.player.baby { 0.9 } else { 1.8 };
-        let offset = (name_w * 0.5 + 9.0) * TAG_PIXEL_UNIT;
 
         let draw = &mut *event.draw;
+        let prev_light = draw.light();
+        draw.set_light(240 | (240 << 8));
         draw.push();
-        draw.translate([0.0, height + 0.5 - 4.0 * TAG_PIXEL_UNIT, 0.0]);
+        draw.translate([0.0, height + 0.86, 0.0]);
         draw.rotate_about(
             [0.0, 1.0, 0.0],
             event.player.body_yaw - camera.yaw - 180.0,
             [0.0; 3],
         );
+        draw.rotate_about([1.0, 0.0, 0.0], -camera.pitch, [0.0; 3]);
 
-        for [x0, y0, x1, y1] in rects {
-            let corners = [
-                [-(offset + x0 * TAG_PIXEL_UNIT), -y0 * TAG_PIXEL_UNIT, 0.0],
-                [-(offset + x1 * TAG_PIXEL_UNIT), -y0 * TAG_PIXEL_UNIT, 0.0],
-                [-(offset + x1 * TAG_PIXEL_UNIT), -y1 * TAG_PIXEL_UNIT, 0.0],
-                [-(offset + x0 * TAG_PIXEL_UNIT), -y1 * TAG_PIXEL_UNIT, 0.0],
-            ];
-            let _ = draw.quad(WHITE_TEX, corners, [0.0, 0.0, 1.0, 1.0], argb);
+        match kind {
+            hud::TagIconKind::Talking | hud::TagIconKind::Whispering => {
+                let label_str = if kind == hud::TagIconKind::Whispering {
+                    "WHISPER"
+                } else {
+                    "TALKING"
+                };
+                let label = Text::literal(label_str);
+                let text_w = draw.text_width(&label).unwrap_or(42.0);
+                let total_w = 25.0 + text_w;
+                let half_w = total_w * 0.5;
+
+                draw_billboard_rect(draw, [-half_w, -6.5, half_w, 6.5], -0.002, 0x0F_172A);
+                draw_billboard_rect(draw, [-half_w, -6.5, -half_w + 2.0, 6.5], -0.001, rgb);
+
+                let icon_cx = -half_w + 10.5;
+                for [x0, y0, x1, y1] in rects {
+                    draw_billboard_rect(draw, [icon_cx + x0, y0, icon_cx + x1, y1], 0.001, rgb);
+                }
+
+                draw.push();
+                draw.translate([0.0, 0.0, 0.002]);
+                draw.scale([TAG_PIXEL_UNIT, -TAG_PIXEL_UNIT, TAG_PIXEL_UNIT]);
+                let _ = draw.text(&label, [-half_w + 19.5, -4.0], rgb, true, Some(0x00_0000));
+                draw.pop();
+            }
+            hud::TagIconKind::Disabled | hud::TagIconKind::Disconnected => {
+                draw_billboard_rect(draw, [-7.0, -6.0, 7.0, 6.0], -0.001, 0x0F_172A);
+                for r in rects {
+                    draw_billboard_rect(draw, r, 0.001, rgb);
+                }
+            }
         }
+
+        draw.set_light(prev_light);
         draw.pop();
     }
 

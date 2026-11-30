@@ -5,7 +5,7 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.1";
+pub const MOD_VERSION: &str = "0.2.2";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = (
@@ -68,6 +68,7 @@ pub struct VoiceState {
 
     pub status: VoiceStatusSnapshot,
     pub entity_to_uuid: Vec<(u32, String)>,
+    pub uuid_to_entity: Vec<(u128, u32)>,
 
     pub group_name_input: String,
     pub group_type_idx: usize,
@@ -95,6 +96,7 @@ impl Default for VoiceState {
             whispering: false,
             status: VoiceStatusSnapshot::default(),
             entity_to_uuid: Vec::new(),
+            uuid_to_entity: Vec::new(),
             group_name_input: "Horizon".to_owned(),
             group_type_idx: 0,
             close_menu_requested: false,
@@ -146,11 +148,81 @@ impl VoiceState {
             .map(|(_, u)| u.as_str())
     }
 
+    pub fn entity_for_uuid(&self, uuid_num: u128) -> Option<u32> {
+        self.uuid_to_entity
+            .iter()
+            .find(|(u, _)| *u == uuid_num)
+            .map(|(_, id)| *id)
+    }
+
+    pub fn remember_player_entity(&mut self, entity_id: u32, uuid_num: u128, uuid: String) {
+        self.entity_to_uuid
+            .retain(|(id, u)| *id != entity_id && !u.eq_ignore_ascii_case(&uuid));
+        if self.entity_to_uuid.len() >= 256 {
+            self.entity_to_uuid.remove(0);
+        }
+        self.entity_to_uuid.push((entity_id, uuid));
+
+        self.uuid_to_entity
+            .retain(|(u, id)| *u != uuid_num && *id != entity_id);
+        if self.uuid_to_entity.len() >= 256 {
+            self.uuid_to_entity.remove(0);
+        }
+        self.uuid_to_entity.push((uuid_num, entity_id));
+    }
+
     pub fn is_talking(&self, uuid: &str) -> bool {
         self.status
             .talking_uuids
             .iter()
             .any(|id| id.eq_ignore_ascii_case(uuid))
+    }
+
+    pub fn is_whispering_uuid(&self, uuid: &str) -> bool {
+        self.status
+            .whispering_uuids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(uuid))
+    }
+
+    pub fn resolve_player_for_render(
+        &mut self,
+        entity_id: u32,
+        player_name: &str,
+    ) -> Option<crate::hud::TagIconKind> {
+        let cached_uuid = self.entity_uuid(entity_id).map(str::to_owned);
+        let found = cached_uuid
+            .as_deref()
+            .and_then(|u| {
+                self.status
+                    .players
+                    .iter()
+                    .find(|p| p.uuid == u && p.name.eq_ignore_ascii_case(player_name))
+            })
+            .or_else(|| {
+                self.status
+                    .players
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(player_name))
+            })
+            .map(|p| (p.uuid_num, p.uuid.clone(), p.disabled, p.disconnected));
+
+        let (uuid_num, uuid, disabled, disconnected) = found?;
+        self.remember_player_entity(entity_id, uuid_num, uuid.clone());
+
+        if self.is_talking(&uuid) {
+            if self.is_whispering_uuid(&uuid) {
+                Some(crate::hud::TagIconKind::Whispering)
+            } else {
+                Some(crate::hud::TagIconKind::Talking)
+            }
+        } else if disabled {
+            Some(crate::hud::TagIconKind::Disabled)
+        } else if disconnected {
+            Some(crate::hud::TagIconKind::Disconnected)
+        } else {
+            None
+        }
     }
 
     pub fn handle_menu_click(&mut self, mouse: [f32; 2]) -> (bool, OutgoingMenuCommand) {
@@ -206,6 +278,7 @@ impl VoiceState {
         self.whispering = false;
         self.mic_test = false;
         self.entity_to_uuid.clear();
+        self.uuid_to_entity.clear();
         self.status = VoiceStatusSnapshot::default();
     }
 }
@@ -251,5 +324,53 @@ mod tests {
         let (handled2, cmd) = st.handle_menu_click([60.0, 10.0]);
         assert!(handled2);
         assert!(matches!(cmd, OutgoingMenuCommand::CreateGroup { .. }));
+    }
+
+    #[test]
+    fn resolve_player_for_render_maps_by_name_and_tracks_whisper() {
+        use crate::hud::TagIconKind;
+        use crate::svc_client::PlayerVoiceView;
+
+        let mut st = VoiceState::default();
+        let uuid_a = "11111111-1111-4111-8111-111111111111".to_owned();
+        let uuid_b = "22222222-2222-4222-8222-222222222222".to_owned();
+        let num_a = 0x1111_1111_1111_4111_8111_1111_1111_1111_u128;
+        let num_b = 0x2222_2222_2222_4222_8222_2222_2222_2222_u128;
+
+        st.status.connected = true;
+        st.status.players = vec![
+            PlayerVoiceView {
+                uuid: uuid_a.clone(),
+                uuid_num: num_a,
+                name: "Alice".to_owned(),
+                muted: false,
+                disabled: false,
+                disconnected: false,
+                group_id: None,
+            },
+            PlayerVoiceView {
+                uuid: uuid_b.clone(),
+                uuid_num: num_b,
+                name: "Bob".to_owned(),
+                muted: false,
+                disabled: true,
+                disconnected: false,
+                group_id: None,
+            },
+        ];
+        st.status.talking_uuids = vec![uuid_a.clone()];
+        st.status.whispering_uuids = vec![uuid_a];
+
+        assert_eq!(
+            st.resolve_player_for_render(77, "alice"),
+            Some(TagIconKind::Whispering)
+        );
+        assert_eq!(st.entity_for_uuid(num_a), Some(77));
+        assert_eq!(
+            st.resolve_player_for_render(88, "Bob"),
+            Some(TagIconKind::Disabled)
+        );
+        assert_eq!(st.entity_for_uuid(num_b), Some(88));
+        assert_eq!(st.resolve_player_for_render(99, "Unknown"), None);
     }
 }

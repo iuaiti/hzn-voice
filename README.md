@@ -1,14 +1,14 @@
-# hzn-voice (`native` Branch — Experimental Full-Native `.hmod`)
+# hzn-voice (Full-Native `.hmod` on `main`)
 
-> **Experimental `native` Branch:** Single-file full native Horizon Rust mod (`mod-native/` -> `hzn_voice.hmod`) with **zero Node.js Companion**, **zero local proxy**, and **zero File IPC**.
+> **Full-Native Horizon Rust Mod (`mod-native/` -> `hzn_voice.hmod`):** Single-file voice chat mod with **zero Node.js Companion**, **zero local proxy**, and **zero File IPC**.
 >
-> Looking for the stable WASM + Companion edition? Switch back to the [`main`](../../tree/main) branch (`v0.1.5`).
+> Looking for the legacy WASM + Companion edition? See tag [`v0.1.5`](../../releases/tag/v0.1.5).
 >
 > **Independent Clean-Room Project:** `hzn-voice` is not affiliated with or endorsed by Simple Voice Chat or Max Henkel. It contains no source code or assets from Simple Voice Chat.
 
 ---
 
-## How the Full-Native Branch Works
+## How the Full-Native Mod Works
 
 Everything runs natively inside Horizon Rust as a single source-packaged `.hmod` built by **Horizon Launcher** (or `horizon-launcher native-build`) against pinned Horizon commit `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`:
 
@@ -18,7 +18,7 @@ Everything runs natively inside Horizon Rust as a single source-packaged `.hmod`
 - **Runtime-Loaded OS Audio I/O (`audio_backend.rs`):**
   - **Linux:** PulseAudio Simple (`libpulse-simple.so.0`, native PipeWire-Pulse & PulseAudio) with automatic ALSA (`libasound.so.2`) fallback.
   - **Windows:** WinMM (`winmm.dll`) multi-buffered 48 kHz capture & playback.
-- **In-Game Controls & UI:** `V` Voice Menu (with native backend status, live mic level bar, VAD threshold marker, and group creation/join/leave), `Caps Lock` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen, HUD badge, active group panel, and 3D speaker name tag icons.
+- **In-Game Controls & UI:** `V` Voice Menu (with native backend status, live mic level bar, VAD threshold marker, and group creation/join/leave), `Caps Lock` PTT, `Mouse 5` Whisper, `M` Mute, `N` Deafen, HUD badge + live active speakers list, active group panel, and glowing 3D `TALKING` / `WHISPER` pills above speaking players' heads.
 
 ---
 
@@ -26,7 +26,7 @@ Everything runs natively inside Horizon Rust as a single source-packaged `.hmod`
 
 **All CI checks and `.hmod` packaging run exclusively on GitHub Actions** (`.github/workflows/build-native-mod.yml`).
 
-1. Download `hzn_voice.hmod` (or `hzn_voice-native-0.2.1.hmod`) from the **`hzn-voice-native-hmod`** GitHub Actions workflow artifact on branch `native`.
+1. Download `hzn_voice.hmod` (or `hzn_voice-native-0.2.2.hmod`) from the **`hzn-voice-native-hmod`** GitHub Actions workflow artifact on branch `main`.
 2. Remove any older WASM `hzn_voice-*.hmod` from your Horizon `horizon-mods/` folder and place the native `hzn_voice.hmod` there.
 3. Ensure your Horizon Launcher instance allows native code (`--trust-native-code` / enable native mods in **Settings > Storage**), click **Build** in Horizon Launcher (against commit `f1bb66f`), and launch the game!
    - You do **not** need to run Companion or connect to `127.0.0.1:25566` anymore — connect directly to any Minecraft `26.3` server!
