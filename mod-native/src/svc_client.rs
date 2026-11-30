@@ -650,8 +650,8 @@ impl SvcClient {
             }
         }
 
-        if let Some((secret, target, compat, cipher, gen)) = spawn_info {
-            self.start_udp_worker(secret, target, compat, cipher, gen);
+        if let Some((secret, target, compat, cipher, sgen)) = spawn_info {
+            self.start_udp_worker(secret, target, compat, cipher, sgen);
         }
     }
 
@@ -747,8 +747,8 @@ impl SvcClient {
             st.outgoing_plugins.drain(..).collect()
         };
 
-        if let Some((secret, target, compat, cipher, gen)) = spawn_info {
-            self.start_udp_worker(secret, target, compat, cipher, gen);
+        if let Some((secret, target, compat, cipher, sgen)) = spawn_info {
+            self.start_udp_worker(secret, target, compat, cipher, sgen);
         }
         drained
     }
