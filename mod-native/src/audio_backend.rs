@@ -586,8 +586,8 @@ mod win_imp {
 
             let hdr_size = core::mem::size_of::<WaveHdr>() as u32;
             let byte_len = (FRAME_SAMPLES * 2) as u32;
-            let mut buffers = Vec::with_capacity(BUFFER_COUNT);
-            let mut hdrs = Vec::with_capacity(BUFFER_COUNT);
+            let mut buffers: Vec<Box<[i16; FRAME_SAMPLES]>> = Vec::with_capacity(BUFFER_COUNT);
+            let mut hdrs: Vec<Box<WaveHdr>> = Vec::with_capacity(BUFFER_COUNT);
             for _ in 0..BUFFER_COUNT {
                 let mut buf = Box::new([0i16; FRAME_SAMPLES]);
                 let mut hdr = Box::new(WaveHdr {
@@ -663,9 +663,11 @@ mod win_imp {
         fn read_frame(&mut self, out: &mut [f32; FRAME_SAMPLES]) -> Result<(), String> {
             let hdr_size = core::mem::size_of::<WaveHdr>() as u32;
             let idx = self.cursor;
-            while (self.hdrs[idx].dw_flags & WHDR_DONE) == 0 {
+            while (unsafe { core::ptr::read_volatile(&self.hdrs[idx].dw_flags) } & WHDR_DONE) == 0 {
                 let wait = unsafe { WaitForSingleObject(self.event, 500) };
-                if wait != WAIT_OBJECT_0 && (self.hdrs[idx].dw_flags & WHDR_DONE) == 0 {
+                if wait != WAIT_OBJECT_0
+                    && (unsafe { core::ptr::read_volatile(&self.hdrs[idx].dw_flags) } & WHDR_DONE) == 0
+                {
                     return Err("WinMM capture timeout".to_owned());
                 }
             }
@@ -725,8 +727,8 @@ mod win_imp {
 
             let hdr_size = core::mem::size_of::<WaveHdr>() as u32;
             let byte_len = (FRAME_SAMPLES * 2 * 2) as u32;
-            let mut buffers = Vec::with_capacity(BUFFER_COUNT);
-            let mut hdrs = Vec::with_capacity(BUFFER_COUNT);
+            let mut buffers: Vec<Box<[i16; FRAME_SAMPLES * 2]>> = Vec::with_capacity(BUFFER_COUNT);
+            let mut hdrs: Vec<Box<WaveHdr>> = Vec::with_capacity(BUFFER_COUNT);
             for _ in 0..BUFFER_COUNT {
                 let mut buf = Box::new([0i16; FRAME_SAMPLES * 2]);
                 let mut hdr = Box::new(WaveHdr {
@@ -787,9 +789,11 @@ mod win_imp {
         fn write_frame(&mut self, stereo: &[f32; FRAME_SAMPLES * 2]) -> Result<(), String> {
             let hdr_size = core::mem::size_of::<WaveHdr>() as u32;
             let idx = self.cursor;
-            while (self.hdrs[idx].dw_flags & WHDR_DONE) == 0 {
+            while (unsafe { core::ptr::read_volatile(&self.hdrs[idx].dw_flags) } & WHDR_DONE) == 0 {
                 let wait = unsafe { WaitForSingleObject(self.event, 500) };
-                if wait != WAIT_OBJECT_0 && (self.hdrs[idx].dw_flags & WHDR_DONE) == 0 {
+                if wait != WAIT_OBJECT_0
+                    && (unsafe { core::ptr::read_volatile(&self.hdrs[idx].dw_flags) } & WHDR_DONE) == 0
+                {
                     return Err("WinMM playback timeout".to_owned());
                 }
             }
