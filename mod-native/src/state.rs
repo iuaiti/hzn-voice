@@ -5,7 +5,7 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.0";
+pub const MOD_VERSION: &str = "0.2.1";
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = (

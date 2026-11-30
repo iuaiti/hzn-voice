@@ -158,7 +158,9 @@ fn send_custom_payload(host: &mut dyn ClientHost, channel: &str, data: &[u8]) {
         return;
     };
     let pkt = ServerboundPlayPacket::new(id, encode_custom_payload_body(channel, data));
-    let _ = host.send_packet(pkt);
+    if let Err(err) = host.send_packet(pkt) {
+        svc().record_send_error(channel, &format!("{err:?}"));
+    }
 }
 
 fn collect_spatial(
@@ -318,7 +320,7 @@ impl Hooks for HznVoiceNativeMod {
                 .client_session()
                 .client_server()
                 .and_then(|s| s.address);
-            if svc().is_session_active() {
+            if svc().is_remote_session_active() {
                 svc().on_subserver_switch(extract_mc_host(server_addr.as_deref()));
             }
             return;
@@ -359,8 +361,13 @@ impl Hooks for HznVoiceNativeMod {
             return;
         }
 
+        let client_server = host.client_session().client_server();
         let playing = host.playing();
         if !playing {
+            if client_server.is_none() && svc().is_session_active() {
+                with_state(VoiceState::reset_session);
+                svc().end_session();
+            }
             let close_menu = with_state(|st| {
                 st.update_ptt(false, false);
                 st.whispering = false;
@@ -395,22 +402,23 @@ impl Hooks for HznVoiceNativeMod {
             deafen_toggled = !deafen_toggled;
         }
 
-        let server_addr = host
-            .client_session()
-            .client_server()
-            .and_then(|s| s.address);
-        let mc_host = extract_mc_host(server_addr.as_deref()).unwrap_or_else(|| "127.0.0.1".to_owned());
-
-        let (start_new_session, preferred_compat) = with_state(|st| {
+        let preferred_compat = with_state(|st| {
             if !st.settings_loaded {
                 pull_settings(host, st);
                 st.settings_loaded = true;
             }
-            (!svc().is_session_active(), PreferredCompat::from_choice(st.svc_compat_choice))
+            PreferredCompat::from_choice(st.svc_compat_choice)
         });
 
-        if start_new_session {
-            svc().begin_session(mc_host, preferred_compat);
+        match client_server {
+            Some(cs) if cs.integrated_local => {
+                svc().ensure_singleplayer_session();
+            }
+            Some(cs) => {
+                let mc_host = extract_mc_host(cs.address.as_deref());
+                svc().ensure_remote_session(mc_host, preferred_compat);
+            }
+            None => {}
         }
 
         let camera = host.camera();

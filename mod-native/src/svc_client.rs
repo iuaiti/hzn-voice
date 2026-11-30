@@ -166,10 +166,37 @@ impl UdpHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionKind {
+    Inactive,
+    Singleplayer,
+    Remote,
+}
+
+fn normalize_host(mc_host: Option<String>) -> Option<String> {
+    mc_host
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn voice_host_specifies_hostname(voice_host: &str) -> bool {
+    let trimmed = voice_host.trim();
+    !(trimmed.is_empty()
+        || trimmed.bytes().all(|b| b.is_ascii_digit())
+        || trimmed.starts_with(':')
+        || trimmed == "[]"
+        || trimmed.starts_with("[]:"))
+}
+
 struct SvcProtocolState {
-    session_active: bool,
+    session_kind: SessionKind,
     session_gen: u64,
-    mc_server_host: String,
+    mc_server_host: Option<String>,
     preferred_compat: PreferredCompat,
     compat_version: i32,
     cipher_mode: SvcCipherMode,
@@ -192,6 +219,8 @@ struct SvcProtocolState {
     last_error: Option<String>,
     last_notice: Option<String>,
     outgoing_plugins: VecDeque<(String, Vec<u8>)>,
+    pending_registered_channels: Option<Vec<String>>,
+    pending_server_payloads: Vec<(String, Vec<u8>)>,
     udp_stop: Option<Arc<AtomicBool>>,
     probe_initial_delay: Duration,
     probe_retry_interval: Duration,
@@ -201,9 +230,9 @@ struct SvcProtocolState {
 impl Default for SvcProtocolState {
     fn default() -> Self {
         Self {
-            session_active: false,
+            session_kind: SessionKind::Inactive,
             session_gen: 0,
-            mc_server_host: "127.0.0.1".to_owned(),
+            mc_server_host: None,
             preferred_compat: PreferredCompat::Auto,
             compat_version: 21,
             cipher_mode: SvcCipherMode::Gcm,
@@ -226,6 +255,8 @@ impl Default for SvcProtocolState {
             last_error: None,
             last_notice: None,
             outgoing_plugins: VecDeque::new(),
+            pending_registered_channels: None,
+            pending_server_payloads: Vec::new(),
             udp_stop: None,
             probe_initial_delay: Duration::from_millis(400),
             probe_retry_interval: Duration::from_millis(2000),
@@ -357,10 +388,40 @@ impl SvcClient {
         }
     }
 
+    fn start_audio(&self) {
+        if !self.audio_enabled {
+            return;
+        }
+        let tx_mic = Arc::clone(&self.udp_tx);
+        let on_mic = Arc::new(move |pkt: &[u8], whispering: bool| {
+            if let Ok(mut guard) = tx_mic.lock()
+                && let Some(h) = guard.as_mut()
+            {
+                h.send_mic(pkt, whispering);
+            }
+        });
+        let tx_stop = Arc::clone(&self.udp_tx);
+        let on_stop = Arc::new(move || {
+            if let Ok(mut guard) = tx_stop.lock()
+                && let Some(h) = guard.as_mut()
+            {
+                h.send_stop_talking();
+            }
+        });
+        self.audio.start(on_mic, on_stop);
+    }
+
     pub fn is_session_active(&self) -> bool {
         self.state
             .lock()
-            .map(|st| st.session_active)
+            .map(|st| st.session_kind != SessionKind::Inactive)
+            .unwrap_or(false)
+    }
+
+    pub fn is_remote_session_active(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.session_kind == SessionKind::Remote)
             .unwrap_or(false)
     }
 
@@ -372,47 +433,141 @@ impl SvcClient {
             .unwrap_or(SvcCodecMode::Voip)
     }
 
-    pub fn begin_session(&self, mc_host: String, preferred: PreferredCompat) {
-        let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    pub fn ensure_singleplayer_session(&self) {
+        let was_inactive = {
+            let Ok(mut st) = self.state.lock() else {
+                return;
+            };
+            if st.session_kind == SessionKind::Singleplayer {
+                return;
+            }
+            let was_inactive = st.session_kind == SessionKind::Inactive;
+            st.session_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            st.session_kind = SessionKind::Singleplayer;
+            st.mc_server_host = None;
+            st.outgoing_plugins.clear();
+            st.pending_registered_channels = None;
+            st.pending_server_payloads.clear();
+            st.reset_connection_state(true);
+            st.last_notice = Some(
+                "Singleplayer (Mic Test only - join a multiplayer server for voice)".to_owned(),
+            );
+            was_inactive
+        };
+
         if let Ok(mut tx) = self.udp_tx.lock() {
             *tx = None;
         }
+        if was_inactive {
+            self.start_audio();
+        } else {
+            self.audio.clear_channels();
+        }
+    }
+
+    pub fn ensure_remote_session(&self, mc_host: Option<String>, preferred: PreferredCompat) {
+        let mc_host = normalize_host(mc_host);
+        let mut spawn_info: Option<UdpSpawnSpec> = None;
+        let mut clear_udp = false;
+        let mut audio_action: Option<bool> = None;
+        let mut replay_regs: Option<Vec<String>> = None;
+        let mut replay_pkts: Vec<(String, Vec<u8>)> = Vec::new();
+
         {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            st.session_gen = next_gen;
-            st.session_active = true;
-            st.mc_server_host = if mc_host.trim().is_empty() {
-                "127.0.0.1".to_owned()
+            if st.session_kind != SessionKind::Remote {
+                let was_inactive = st.session_kind == SessionKind::Inactive;
+                let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                clear_udp = true;
+                audio_action = Some(was_inactive);
+                st.session_gen = next_gen;
+                st.session_kind = SessionKind::Remote;
+                st.mc_server_host = mc_host;
+                st.preferred_compat = preferred;
+                st.outgoing_plugins.clear();
+                st.reset_connection_state(true);
+                st.probe_idx = 0;
+                st.probe_next_at = Some(Instant::now() + st.probe_initial_delay);
+                replay_regs = st.pending_registered_channels.take();
+                replay_pkts = std::mem::take(&mut st.pending_server_payloads);
             } else {
-                mc_host
-            };
-            st.preferred_compat = preferred;
-            st.outgoing_plugins.clear();
-            st.reset_connection_state(true);
-            st.probe_idx = 0;
-            st.probe_next_at = Some(Instant::now() + st.probe_initial_delay);
+                st.preferred_compat = preferred;
+                if let Some(new_host) = mc_host {
+                    let upgrade_loopback = st.mc_server_host.is_none()
+                        || (st.mc_server_host.as_deref().is_some_and(is_loopback_host)
+                            && !is_loopback_host(&new_host));
+                    if upgrade_loopback {
+                        st.mc_server_host = Some(new_host.clone());
+                        if let Some(secret) = st.secret_data.clone()
+                            && !voice_host_specifies_hostname(&secret.voice_host)
+                        {
+                            let target = parse_voice_host(
+                                &secret.voice_host,
+                                &new_host,
+                                secret.server_port,
+                            );
+                            if st.voice_target.as_ref() != Some(&target) {
+                                clear_udp = true;
+                                st.voice_target = Some(target.clone());
+                                st.last_error = None;
+                                st.last_notice = Some(format!(
+                                    "SVC secret received, connecting UDP {}:{}",
+                                    target.0, target.1
+                                ));
+                                spawn_info = Some(UdpSpawnSpec {
+                                    secret,
+                                    target,
+                                    compat: st.compat_version,
+                                    cipher: st.cipher_mode,
+                                    session_gen: st.session_gen,
+                                });
+                            }
+                        }
+                    } else if let Some(old_host) = st.mc_server_host.as_deref()
+                        && !old_host.eq_ignore_ascii_case(&new_host)
+                    {
+                        let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        clear_udp = true;
+                        audio_action = Some(false);
+                        st.session_gen = next_gen;
+                        st.mc_server_host = Some(new_host);
+                        st.outgoing_plugins.clear();
+                        st.pending_registered_channels = None;
+                        st.pending_server_payloads.clear();
+                        st.reset_connection_state(true);
+                        st.probe_idx = 0;
+                        st.probe_next_at = Some(Instant::now() + st.probe_initial_delay);
+                    }
+                }
+            }
         }
 
-        if self.audio_enabled {
-            let tx_mic = Arc::clone(&self.udp_tx);
-            let on_mic = Arc::new(move |pkt: &[u8], whispering: bool| {
-                if let Ok(mut guard) = tx_mic.lock()
-                    && let Some(h) = guard.as_mut()
-                {
-                    h.send_mic(pkt, whispering);
-                }
-            });
-            let tx_stop = Arc::clone(&self.udp_tx);
-            let on_stop = Arc::new(move || {
-                if let Ok(mut guard) = tx_stop.lock()
-                    && let Some(h) = guard.as_mut()
-                {
-                    h.send_stop_talking();
-                }
-            });
-            self.audio.start(on_mic, on_stop);
+        if clear_udp && let Ok(mut tx) = self.udp_tx.lock() {
+            *tx = None;
+        }
+        if let Some(start) = audio_action {
+            if start {
+                self.start_audio();
+            } else {
+                self.audio.clear_channels();
+            }
+        }
+        if let Some(channels) = replay_regs {
+            self.on_server_registered_channels(&channels);
+        }
+        for (channel, data) in replay_pkts {
+            self.on_server_plugin_payload(&channel, &data);
+        }
+        if let Some(spec) = spawn_info {
+            self.start_udp_worker(
+                spec.secret,
+                spec.target,
+                spec.compat,
+                spec.cipher,
+                spec.session_gen,
+            );
         }
     }
 
@@ -420,26 +575,28 @@ impl SvcClient {
     /// Simple Voice Chat handshake when switching Velocity/BungeeCord backend servers.
     pub fn on_subserver_switch(&self, mc_host: Option<String>) {
         let next_gen = self.active_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut tx) = self.udp_tx.lock() {
-            *tx = None;
-        }
         {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            if !st.session_active {
+            if st.session_kind != SessionKind::Remote {
                 return;
             }
             st.session_gen = next_gen;
-            if let Some(h) = mc_host
-                && !h.trim().is_empty()
+            if let Some(h) = normalize_host(mc_host)
+                && (st.mc_server_host.is_none() || !is_loopback_host(&h))
             {
-                st.mc_server_host = h;
+                st.mc_server_host = Some(h);
             }
             st.outgoing_plugins.clear();
+            st.pending_registered_channels = None;
+            st.pending_server_payloads.clear();
             st.reset_connection_state(true);
             st.probe_idx = 0;
             st.probe_next_at = Some(Instant::now() + st.probe_initial_delay);
+        }
+        if let Ok(mut tx) = self.udp_tx.lock() {
+            *tx = None;
         }
         self.audio.clear_channels();
     }
@@ -450,12 +607,23 @@ impl SvcClient {
             *tx = None;
         }
         if let Ok(mut st) = self.state.lock() {
-            st.session_active = false;
+            st.session_kind = SessionKind::Inactive;
+            st.mc_server_host = None;
             st.outgoing_plugins.clear();
+            st.pending_registered_channels = None;
+            st.pending_server_payloads.clear();
             st.reset_connection_state(true);
         }
         if self.audio_enabled {
             self.audio.stop();
+        }
+    }
+
+    pub fn record_send_error(&self, channel: &str, detail: &str) {
+        if let Ok(mut st) = self.state.lock()
+            && st.session_kind == SessionKind::Remote
+        {
+            st.last_error = Some(format!("Failed sending {channel}: {detail}"));
         }
     }
 
@@ -488,7 +656,10 @@ impl SvcClient {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if !st.session_active {
+        if st.session_kind != SessionKind::Remote {
+            if st.session_kind == SessionKind::Inactive {
+                st.pending_registered_channels = Some(channels.to_vec());
+            }
             return;
         }
         st.server_hinted_compat = true;
@@ -517,7 +688,13 @@ impl SvcClient {
             let Ok(mut st) = self.state.lock() else {
                 return;
             };
-            if !st.session_active {
+            if st.session_kind != SessionKind::Remote {
+                if st.session_kind == SessionKind::Inactive
+                    && st.pending_server_payloads.len() < 64
+                {
+                    st.pending_server_payloads
+                        .push((channel.to_owned(), data.to_vec()));
+                }
                 return;
             }
             let ver = st.compat_version;
@@ -528,24 +705,30 @@ impl SvcClient {
                         st.reconnect_at = None;
                         let target = parse_voice_host(
                             &parsed.voice_host,
-                            &st.mc_server_host,
+                            st.mc_server_host.as_deref().unwrap_or(""),
                             parsed.server_port,
                         );
-                        st.last_error = None;
-                        st.last_notice = Some(format!(
-                            "SVC secret received, connecting UDP {}:{}",
-                            target.0, target.1
-                        ));
                         st.secret_data = Some(parsed.clone());
-                        st.voice_target = Some(target.clone());
                         st.sync_own_state();
-                        spawn_info = Some(UdpSpawnSpec {
-                            secret: parsed,
-                            target,
-                            compat: ver,
-                            cipher: st.cipher_mode,
-                            session_gen: st.session_gen,
-                        });
+                        if target.0.is_empty() {
+                            st.voice_target = None;
+                            st.last_error =
+                                Some("Server address unavailable for UDP voice".to_owned());
+                        } else {
+                            st.voice_target = Some(target.clone());
+                            st.last_error = None;
+                            st.last_notice = Some(format!(
+                                "SVC secret received, connecting UDP {}:{}",
+                                target.0, target.1
+                            ));
+                            spawn_info = Some(UdpSpawnSpec {
+                                secret: parsed,
+                                target,
+                                compat: ver,
+                                cipher: st.cipher_mode,
+                                session_gen: st.session_gen,
+                            });
+                        }
                         Ok(())
                     }
                     Err(e) => Err(e),
@@ -667,7 +850,11 @@ impl SvcClient {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if !st.secret_data.as_ref().is_some_and(|s| s.groups_enabled) {
+        let Some(secret) = st.secret_data.as_ref() else {
+            st.last_notice = Some("Not connected to a voice server".to_owned());
+            return;
+        };
+        if !secret.groups_enabled {
             st.last_notice = Some("Voice groups are disabled on this server".to_owned());
             return;
         }
@@ -681,7 +868,12 @@ impl SvcClient {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
-        if !st.secret_data.as_ref().is_some_and(|s| s.groups_enabled) {
+        let Some(secret) = st.secret_data.as_ref() else {
+            st.last_notice = Some("Not connected to a voice server".to_owned());
+            return;
+        };
+        if !secret.groups_enabled {
+            st.last_notice = Some("Voice groups are disabled on this server".to_owned());
             return;
         }
         if let Ok(payload) = encode_join_group_packet(group_id, password) {
@@ -704,7 +896,7 @@ impl SvcClient {
             let Ok(mut st) = self.state.lock() else {
                 return Vec::new();
             };
-            if !st.session_active {
+            if st.session_kind != SessionKind::Remote {
                 return Vec::new();
             }
 
@@ -783,8 +975,8 @@ impl SvcClient {
             .as_ref()
             .map(|(h, p)| format!("{h}:{p}"))
             .or_else(|| {
-                if st.session_active {
-                    Some(st.mc_server_host.clone())
+                if st.session_kind == SessionKind::Remote {
+                    st.mc_server_host.clone()
                 } else {
                     None
                 }
@@ -1133,7 +1325,7 @@ fn trigger_udp_reconnect(ctx: &UdpWorkerCtx, error_msg: String, request_fresh_se
     }
     if let Ok(mut st) = ctx.state.lock()
         && st.session_gen == ctx.session_gen
-        && st.session_active
+        && st.session_kind == SessionKind::Remote
     {
         st.authenticated = false;
         st.udp_connected = false;
@@ -1217,7 +1409,7 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_millis(50),
         );
-        client.begin_session("127.0.0.1".to_owned(), PreferredCompat::Auto);
+        client.ensure_remote_session(Some("127.0.0.1".to_owned()), PreferredCompat::Auto);
         client.on_server_registered_channels(&[
             "voicechat:secret".to_owned(),
             "voicechat:client_state".to_owned(),
@@ -1328,7 +1520,7 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_millis(50),
         );
-        client.begin_session("127.0.0.1".to_owned(), PreferredCompat::Auto);
+        client.ensure_remote_session(Some("127.0.0.1".to_owned()), PreferredCompat::Auto);
 
         let mut versions = Vec::new();
         let wait_deadline = Instant::now() + Duration::from_secs(2);
@@ -1368,5 +1560,111 @@ mod tests {
         client.end_session();
         stop_srv.store(true, Ordering::Release);
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn singleplayer_then_remote_uses_real_server_host_not_loopback() {
+        let client = SvcClient::new(false);
+        client.set_test_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        );
+        client.ensure_singleplayer_session();
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(client.tick_timers_and_drain().is_empty());
+
+        client.ensure_remote_session(
+            Some("play.example.invalid".to_owned()),
+            PreferredCompat::Auto,
+        );
+        let secret_pkt = encode_secret_packet(
+            &SvcSecretData {
+                secret: [0x33u8; 16],
+                connection_id: 0x0102_0304_4506_8708_090a_0b0c_0d0e_0f10_u128,
+                server_port: 25108,
+                player_uuid: 0x1111_1111_2222_4333_8444_5555_5555_5555_u128,
+                codec: SvcCodecMode::Voip,
+                voice_chat_distance: 48.0,
+                keep_alive_ms: 1000,
+                groups_enabled: true,
+                voice_host: String::new(),
+            },
+            21,
+        );
+        client.on_server_plugin_payload("voicechat:secret", &secret_pkt);
+
+        let snap = client.get_status_snapshot();
+        assert_eq!(snap.server_host.as_deref(), Some("play.example.invalid:25108"));
+        assert!(
+            snap.last_notice
+                .as_deref()
+                .is_some_and(|m| m.contains("play.example.invalid:25108"))
+        );
+
+        client.end_session();
+    }
+
+    #[test]
+    fn buffers_early_register_and_secret_until_remote_session_starts() {
+        let client = SvcClient::new(false);
+        client.set_test_timings(
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+        );
+        client.on_server_registered_channels(&[
+            "voicechat:secret".to_owned(),
+            "voicechat:client_state".to_owned(),
+        ]);
+
+        client.ensure_remote_session(Some("127.0.0.1".to_owned()), PreferredCompat::Auto);
+        let outgoing = client.tick_timers_and_drain();
+        assert!(outgoing.iter().any(|(ch, _)| ch == "minecraft:register"));
+        assert!(outgoing.iter().any(|(ch, _)| ch == "voicechat:request_secret"));
+
+        let secret_pkt = encode_secret_packet(
+            &SvcSecretData {
+                secret: [0x44u8; 16],
+                connection_id: 0x0102_0304_4506_8708_090a_0b0c_0d0e_0f10_u128,
+                server_port: 25108,
+                player_uuid: 0x1111_1111_2222_4333_8444_5555_5555_5555_u128,
+                codec: SvcCodecMode::Voip,
+                voice_chat_distance: 48.0,
+                keep_alive_ms: 1000,
+                groups_enabled: false,
+                voice_host: String::new(),
+            },
+            21,
+        );
+        client.on_server_plugin_payload("voicechat:secret", &secret_pkt);
+        assert_eq!(
+            client.get_status_snapshot().server_host.as_deref(),
+            Some("127.0.0.1:25108")
+        );
+
+        // Late real host upgrades the loopback address & target cleanly.
+        client.ensure_remote_session(
+            Some("voice.example.invalid".to_owned()),
+            PreferredCompat::Auto,
+        );
+        assert_eq!(
+            client.get_status_snapshot().server_host.as_deref(),
+            Some("voice.example.invalid:25108")
+        );
+
+        client.end_session();
+    }
+
+    #[test]
+    fn create_group_while_unconnected_reports_not_connected() {
+        let client = SvcClient::new(false);
+        client.ensure_singleplayer_session();
+        client.create_group("Horizon", None, GroupType::Normal);
+        assert_eq!(
+            client.get_status_snapshot().last_notice.as_deref(),
+            Some("Not connected to a voice server")
+        );
+        client.end_session();
     }
 }
