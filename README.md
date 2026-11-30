@@ -26,7 +26,7 @@ Everything runs natively inside Horizon Rust as a single source-packaged `.hmod`
 
 **All CI checks and `.hmod` packaging run exclusively on GitHub Actions** (`.github/workflows/build-native-mod.yml`).
 
-1. Download `hzn_voice.hmod` (or `hzn_voice-native-0.2.2.hmod`) from the **`hzn-voice-native-hmod`** GitHub Actions workflow artifact on branch `main`.
+1. Download `hzn_voice.hmod` (or `hzn_voice-native-0.2.2.hmod`) from [**GitHub Releases**](../../releases/latest) (or the **`hzn-voice-native-hmod`** GitHub Actions workflow artifact on branch `main`).
 2. Remove any older WASM `hzn_voice-*.hmod` from your Horizon `horizon-mods/` folder and place the native `hzn_voice.hmod` there.
 3. Ensure your Horizon Launcher instance allows native code (`--trust-native-code` / enable native mods in **Settings > Storage**), click **Build** in Horizon Launcher (against commit `f1bb66f`), and launch the game!
    - You do **not** need to run Companion or connect to `127.0.0.1:25566` anymore — connect directly to any Minecraft `26.3` server!
