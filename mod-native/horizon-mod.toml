@@ -1,6 +1,6 @@
 id = "hzn_voice"
 name = "Horizon Voice"
-version = "0.2.2"
+version = "0.2.3"
 description = "Full native proximity voice chat (Simple Voice Chat v21/v20/v18) with built-in Opus, AES-128-GCM/CBC, 3D spatial audio, HUD, and Voice Menu for Horizon."
 authors = ["iuaiti"]
 license = "MIT"
@@ -10,5 +10,5 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-horizon = "f1bb66f353cf67f2aa4665293fc75c8d91186fc7"
+horizon = "8c402229c92778294e2a729623355f8427372a3c"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

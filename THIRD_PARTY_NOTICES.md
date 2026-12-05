@@ -26,8 +26,8 @@
    - Licenses: MIT / Apache-2.0 (build and development tooling only).
 
 6. **Horizon Mod API (`horizon-mod-api`)**
-   - Upstream: https://github.com/rdbtCVS/horizon (pinned commit `f1bb66f353cf67f2aa4665293fc75c8d91186fc7`)
-   - Compiled against upstream SDK during GitHub Actions `build-mod.yml`.
+   - Upstream: https://github.com/rdbtCVS/horizon (pinned commit `8c402229c92778294e2a729623355f8427372a3c`)
+   - Compiled against upstream SDK during GitHub Actions `build-mod.yml` / `build-native-mod.yml`.
 
 7. **Protocol Research References**
    - Minecraft 26.3 (Protocol 777) packet IDs verified against `horizon-protocol/src/ids.rs`.

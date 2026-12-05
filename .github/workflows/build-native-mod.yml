@@ -10,13 +10,13 @@ on:
       horizon_ref:
         description: "rdbtCVS/horizon commit SHA or branch to build against"
         required: false
-        default: "f1bb66f353cf67f2aa4665293fc75c8d91186fc7"
+        default: "8c402229c92778294e2a729623355f8427372a3c"
   workflow_call:
 
 env:
   MOD_ID: hzn_voice
   HORIZON_REPO: https://github.com/rdbtCVS/horizon.git
-  DEFAULT_HORIZON_REF: f1bb66f353cf67f2aa4665293fc75c8d91186fc7
+  DEFAULT_HORIZON_REF: 8c402229c92778294e2a729623355f8427372a3c
 
 jobs:
   build-native-mod:
@@ -119,11 +119,21 @@ jobs:
           cargo +${RUST_VERSION} fetch --manifest-path "${INERT}/Cargo.toml" --locked
           rm -rf "${INERT}"
 
-      - name: Build cargo-horizon-mod from Horizon upstream
+      - name: Build cargo-horizon-mod & horizon-stage from Horizon upstream
         run: |
           cargo +${RUST_VERSION} build --release \
             --manifest-path .horizon-upstream/Cargo.toml \
             -p cargo-horizon-mod
+          cargo +${RUST_VERSION} build --release \
+            --manifest-path .horizon-upstream/Cargo.toml \
+            -p horizon-mod-api-gen --bin horizon-stage
+
+      - name: Export Horizon API surface.json
+        run: |
+          .horizon-upstream/target/release/horizon-stage surface \
+            .horizon-upstream \
+            "${RUNNER_TEMP}/surface.json"
+          test -s "${RUNNER_TEMP}/surface.json"
 
       - name: Stage test workspace for mod-native clippy & unit tests
         run: |
@@ -177,13 +187,27 @@ jobs:
             mod-native/src/audio_backend.rs
           rm -f /tmp/libaudio_backend_win.rlib
 
-      - name: Stage unmodified native .hmod project & pack via Horizon Package::pack_directory
+      - name: Stage unmodified native .hmod project, scan uses.json & pack via Package::pack_directory_with
+        env:
+          HORIZON_REF: ${{ steps.hzn.outputs.ref }}
         run: |
           set -o pipefail
-          STAGE=".horizon-upstream/.mod-native-pack"
+          STAGE="${RUNNER_TEMP}/mod-native-pack"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
           cp -R mod-native/Cargo.toml mod-native/Cargo.lock mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
+
+          .horizon-upstream/target/release/horizon-stage uses \
+            "${RUNNER_TEMP}/surface.json" \
+            "${STAGE}" \
+            --json "${RUNNER_TEMP}/uses.json" \
+            --made-for "${HORIZON_REF}"
+          test -s "${RUNNER_TEMP}/uses.json"
+
+          .horizon-upstream/target/release/horizon-stage fits \
+            "${RUNNER_TEMP}/uses.json" \
+            "${RUNNER_TEMP}/surface.json"
+
           HELPER=".horizon-upstream/crates/horizon-mod-package/examples/pack_native_hmod.rs"
           mkdir -p "$(dirname "${HELPER}")"
           cat > "${HELPER}" <<'RS'
@@ -193,26 +217,35 @@ jobs:
 
           fn main() -> ExitCode {
               let mut args = std::env::args_os().skip(1);
-              let Some(root) = args.next().map(PathBuf::from) else {
-                  eprintln!("usage: pack_native_hmod <project-dir> <output.hmod>");
+              let (Some(root), Some(uses_path), Some(out)) = (
+                  args.next().map(PathBuf::from),
+                  args.next().map(PathBuf::from),
+                  args.next().map(PathBuf::from),
+              ) else {
+                  eprintln!("usage: pack_native_hmod <project-dir> <uses.json> <output.hmod>");
                   return ExitCode::FAILURE;
               };
-              let Some(out) = args.next().map(PathBuf::from) else {
-                  eprintln!("usage: pack_native_hmod <project-dir> <output.hmod>");
-                  return ExitCode::FAILURE;
-              };
-              let bytes = match Package::pack_directory(&root) {
+              let uses_bytes = match std::fs::read(&uses_path) {
                   Ok(bytes) => bytes,
                   Err(err) => {
-                      eprintln!("pack_directory failed: {err}");
+                      eprintln!("read uses.json failed: {err}");
                       return ExitCode::FAILURE;
                   }
               };
-              if let Some(parent) = out.parent() {
-                  if let Err(err) = std::fs::create_dir_all(parent) {
-                      eprintln!("create_dir_all failed: {err}");
+              let bytes = match Package::pack_directory_with(&root, Some(&uses_bytes)) {
+                  Ok(bytes) => bytes,
+                  Err(err) => {
+                      eprintln!("pack_directory_with failed: {err}");
                       return ExitCode::FAILURE;
                   }
+              };
+              if let Err(err) = out
+                  .parent()
+                  .filter(|p| !p.as_os_str().is_empty())
+                  .map_or(Ok(()), std::fs::create_dir_all)
+              {
+                  eprintln!("create_dir_all failed: {err}");
+                  return ExitCode::FAILURE;
               }
               if let Err(err) = std::fs::write(&out, bytes) {
                   eprintln!("write failed: {err}");
@@ -227,38 +260,52 @@ jobs:
             --manifest-path .horizon-upstream/Cargo.toml \
             -p horizon-mod-package \
             --example pack_native_hmod \
-            -- "${STAGE}" "${STAGE}/target/horizon-mod/${MOD_ID}.hmod" 2>&1 | tee mod-native-pack.log
+            -- "${STAGE}" "${RUNNER_TEMP}/uses.json" "${STAGE}/target/horizon-mod/${MOD_ID}.hmod" 2>&1 | tee mod-native-pack.log
           if grep -Eq 'warning: `mod-hzn_voice`|warning: `pack_native_hmod`' mod-native-pack.log; then
             echo "::error::Compiler warnings detected while packing native .hmod"
             exit 1
           fi
 
       - name: Validate native .hmod package via cargo horizon-mod check & zip inspection
+        env:
+          HORIZON_REF: ${{ steps.hzn.outputs.ref }}
         run: |
           export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
-          HMOD=".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod"
+          HMOD="${RUNNER_TEMP}/mod-native-pack/target/horizon-mod/${MOD_ID}.hmod"
           test -f "${HMOD}"
           cargo horizon-mod check "${HMOD}" --json | tee check-report.json
+          cargo horizon-mod check "${HMOD}" > check-text.out 2> check-text.err
+          cat check-text.out
+          cat check-text.err >&2
           python3 - <<'PY'
-          import json, zipfile
+          import json, os, tomllib, zipfile
           from pathlib import Path
+
+          horizon_ref = os.environ["HORIZON_REF"]
+          manifest = tomllib.loads(Path("mod-native/horizon-mod.toml").read_text(encoding="utf-8"))
+          assert manifest["native"]["horizon"] == horizon_ref, (manifest["native"]["horizon"], horizon_ref)
+          mixins_rev = manifest["native"]["mixins"]
 
           payload = json.load(open("check-report.json", "r", encoding="utf-8"))
           assert payload.get("ok") is True, f"Check failed: {payload}"
           report = payload.get("report", payload)
           assert report.get("kind") == "native-mod", f"Expected native-mod, got: {payload}"
           assert report.get("id") == "hzn_voice", f"Unexpected id: {payload}"
-          assert report.get("version") == "0.2.2", f"Unexpected version: {payload}"
-          assert report.get("api") == "native-1/f1bb66f353cf67f2aa4665293fc75c8d91186fc7/e59da9094f0c2fdda6c627fe9eff22dec6a906f0", f"Unexpected api: {payload}"
+          assert report.get("version") == "0.2.3", f"Unexpected version: {payload}"
+          assert report.get("api") == f"native-1/{horizon_ref}/{mixins_rev}", f"Unexpected api: {payload}"
           assert report.get("wasm") is False, f"Expected wasm=false, got: {payload}"
 
-          hmod = Path(".horizon-upstream/.mod-native-pack/target/horizon-mod/hzn_voice.hmod")
+          compat_err = Path("check-text.err").read_text(encoding="utf-8")
+          assert "Nightly compatibility: portable." in compat_err, f"Unexpected compatibility hint: {compat_err!r}"
+
+          hmod = Path(os.environ["RUNNER_TEMP"]) / "mod-native-pack/target/horizon-mod/hzn_voice.hmod"
           with zipfile.ZipFile(hmod, "r") as zf:
               names = set(zf.namelist())
               required = {
                   "horizon-mod.toml",
                   "Cargo.toml",
                   "Cargo.lock",
+                  "uses.json",
                   "icon.png",
                   "assets/hzn_voice/lang/en_us.json",
                   "src/lib.rs",
@@ -277,6 +324,16 @@ jobs:
               assert not any(n.startswith(("target/", ".horizon/", ".git/")) or n == "mod.wasm" for n in names), f"Unexpected entries: {names}"
               cargo_txt = zf.read("Cargo.toml").decode("utf-8")
               assert '.horizon/sdk/api/crates/horizon-mod-api' in cargo_txt, cargo_txt
+
+              uses_doc = json.loads(zf.read("uses.json").decode("utf-8"))
+              assert uses_doc.get("schema") == 1, f"Unexpected uses schema: {uses_doc}"
+              assert uses_doc.get("made_for") == horizon_ref, f"Unexpected uses made_for: {uses_doc}"
+              entries = uses_doc.get("entries", [])
+              assert len(entries) > 0, f"Empty uses.json entries: {uses_doc}"
+              entry_ids = {e["id"] for e in entries}
+              assert "macro:horizon_mod" in entry_ids, f"Missing macro:horizon_mod in {entry_ids}"
+              assert "trait:Hooks" in entry_ids, f"Missing trait:Hooks in {entry_ids}"
+              print(f"Verified uses.json with {len(entries)} entries (made_for={uses_doc['made_for']})")
           print("Verified native .hmod package:", json.dumps(payload, indent=2))
           PY
 
@@ -284,8 +341,8 @@ jobs:
         run: |
           mkdir -p dist-native-mod
           MOD_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("mod-native/horizon-mod.toml","rb"))["version"])')"
-          cp ".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}.hmod"
-          cp ".horizon-upstream/.mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}-native-${MOD_VER}.hmod"
+          cp "${RUNNER_TEMP}/mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}.hmod"
+          cp "${RUNNER_TEMP}/mod-native-pack/target/horizon-mod/${MOD_ID}.hmod" "dist-native-mod/${MOD_ID}-native-${MOD_VER}.hmod"
           (cd dist-native-mod && sha256sum *.hmod > SHA256SUMS-native-mod.txt)
           ls -lh dist-native-mod/
 
