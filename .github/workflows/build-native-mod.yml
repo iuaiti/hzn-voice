@@ -8,14 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       horizon_ref:
-        description: "rdbtCVS/horizon commit SHA or branch to build against"
+        description: "horizon-rust/horizon commit SHA or branch to build against"
         required: false
         default: "8c402229c92778294e2a729623355f8427372a3c"
   workflow_call:
 
 env:
   MOD_ID: hzn_voice
-  HORIZON_REPO: https://github.com/rdbtCVS/horizon.git
+  HORIZON_REPO: https://github.com/horizon-rust/horizon.git
   DEFAULT_HORIZON_REF: 8c402229c92778294e2a729623355f8427372a3c
 
 jobs:
