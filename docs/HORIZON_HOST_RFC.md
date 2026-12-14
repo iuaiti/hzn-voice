@@ -1,7 +1,7 @@
 # Horizon Host Capability RFC: Companion Lifecycle & Mod IPC
 
 **Status:** Draft Request for Horizon Rust Host (`horizon-mod-package` / `horizon-mod-wasm` / `horizon-mod-vocab`)  
-**Target SDK baseline inspected:** `rdbtCVS/horizon` commit `f1bb66f353cf67f2aa4665293fc75c8d91186fc7` (`api = "0.2"`)
+**Target SDK baseline inspected:** `horizon-rust/horizon` commit `f1bb66f353cf67f2aa4665293fc75c8d91186fc7` (`api = "0.2"`)
 
 ## Summary
 

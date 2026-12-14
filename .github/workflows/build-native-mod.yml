@@ -10,13 +10,13 @@ on:
       horizon_ref:
         description: "horizon-rust/horizon commit SHA or branch to build against"
         required: false
-        default: "8c402229c92778294e2a729623355f8427372a3c"
+        default: "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
   workflow_call:
 
 env:
   MOD_ID: hzn_voice
   HORIZON_REPO: https://github.com/horizon-rust/horizon.git
-  DEFAULT_HORIZON_REF: 8c402229c92778294e2a729623355f8427372a3c
+  DEFAULT_HORIZON_REF: 7ec3f5b46c2cd06bff377e8080bffef3e7edff19
 
 jobs:
   build-native-mod:
@@ -32,16 +32,18 @@ jobs:
           REF="${{ github.event.inputs.horizon_ref || env.DEFAULT_HORIZON_REF }}"
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
 
-      - name: Clone rdbtCVS/horizon at pinned revision
+      - name: Clone horizon-rust/horizon at pinned revision
         run: |
           rm -rf .horizon-upstream
           git init -b main .horizon-upstream
           git -C .horizon-upstream remote add origin "${HORIZON_REPO}"
           git -C .horizon-upstream fetch --depth 1 origin "${{ steps.hzn.outputs.ref }}"
           git -C .horizon-upstream checkout FETCH_HEAD
+          HORIZON_SHA="$(git -C .horizon-upstream rev-parse HEAD)"
+          echo "HORIZON_SHA=${HORIZON_SHA}" >> "$GITHUB_ENV"
           RUST_VER="$(tr -d '\r\n ' < .horizon-upstream/tools/ci/rust-version)"
           echo "RUST_VERSION=${RUST_VER}" >> "$GITHUB_ENV"
-          echo "Pinned Rust toolchain from Horizon: ${RUST_VER}"
+          echo "Resolved Horizon revision: ${HORIZON_SHA} (Rust ${RUST_VER})"
 
       - name: Install Rust toolchain (${{ env.RUST_VERSION }}) with clippy, rustfmt & win64 check target
         run: |
@@ -55,26 +57,122 @@ jobs:
             .horizon-upstream/target
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: ${{ runner.os }}-hzn-native-${{ steps.hzn.outputs.ref }}-${{ env.RUST_VERSION }}-${{ hashFiles('mod-native/Cargo.toml', 'mod-native/Cargo.lock') }}
+          key: ${{ runner.os }}-hzn-native-${{ env.HORIZON_SHA }}-${{ env.RUST_VERSION }}-${{ hashFiles('mod-native/Cargo.toml', 'mod-native/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-hzn-native-${{ steps.hzn.outputs.ref }}-${{ env.RUST_VERSION }}-
+            ${{ runner.os }}-hzn-native-${{ env.HORIZON_SHA }}-${{ env.RUST_VERSION }}-
 
-      - name: Validate mod-native Cargo.lock against Horizon Cargo.lock & inert Cargo metadata
+      - name: Stage mod-native source tree and align with target Horizon revision
         run: |
-          python3 - <<'PY'
-          import tomllib
+          SRC="${RUNNER_TEMP}/mod-native-src"
+          rm -rf "${SRC}"
+          mkdir -p "${SRC}"
+          cp -R mod-native/Cargo.toml mod-native/Cargo.lock mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${SRC}/"
+          cp LICENSE "${SRC}/LICENSE"
+
+          SYNC_RES="$(python3 - <<'PY'
+          import os, re, tomllib
           from pathlib import Path
 
-          cargo_toml = tomllib.loads(Path("mod-native/Cargo.toml").read_text(encoding="utf-8"))
+          src = Path(os.environ["RUNNER_TEMP"]) / "mod-native-src"
+          horizon_sha = os.environ["HORIZON_SHA"]
+          manifest_txt = (src / "horizon-mod.toml").read_text(encoding="utf-8")
+          manifest = tomllib.loads(manifest_txt)
+
+          if manifest["native"]["horizon"] == horizon_sha:
+              print("sync_needed=false")
+              raise SystemExit(0)
+
+          # Custom workflow_dispatch horizon_ref: align manifest pin, mixins REV, and direct deps cleanly.
+          mixins_src = Path(".horizon-upstream/crates/horizon-mod-package/src/mixins_tool.rs").read_text(encoding="utf-8")
+          rev_match = re.search(r'pub const REV:\s*&str\s*=\s*"([0-9a-f]{40})"', mixins_src)
+          assert rev_match, "Could not locate mixins_tool::REV in .horizon-upstream"
+          mixins_rev = rev_match.group(1)
+
+          manifest_txt = re.sub(
+              r'^horizon\s*=\s*"[^"]+"',
+              f'horizon = "{horizon_sha}"',
+              manifest_txt,
+              flags=re.MULTILINE,
+          )
+          manifest_txt = re.sub(
+              r'^mixins\s*=\s*"[^"]+"',
+              f'mixins = "{mixins_rev}"',
+              manifest_txt,
+              flags=re.MULTILINE,
+          )
+          (src / "horizon-mod.toml").write_text(manifest_txt, encoding="utf-8")
+
+          hzn_lock = tomllib.loads(Path(".horizon-upstream/Cargo.lock").read_text(encoding="utf-8"))
+          by_name = {}
+          for pkg in hzn_lock["package"]:
+              if "source" in pkg:
+                  by_name.setdefault(pkg["name"], []).append(pkg)
+
+          def parse_ver(v):
+              core = v.split("+", 1)[0].split("-", 1)[0]
+              return tuple(int(x) for x in core.split(".")[:3])
+
+          cargo_txt = (src / "Cargo.toml").read_text(encoding="utf-8")
+          for dep_name in ["rusty-opus", "aes", "getrandom", "libc"]:
+              m = re.search(rf'^({re.escape(dep_name)}\s*=\s*"=)([^"]+)(")', cargo_txt, flags=re.MULTILINE)
+              if not m:
+                  continue
+              cur_ver = parse_ver(m.group(2))
+              candidates = by_name.get(dep_name, [])
+              if cur_ver[0] == 0:
+                  compat = [c for c in candidates if parse_ver(c["version"])[:2] == cur_ver[:2]]
+              else:
+                  compat = [c for c in candidates if parse_ver(c["version"])[0] == cur_ver[0]]
+              assert compat, f"No compatible version of {dep_name} (from {m.group(2)}) in target Horizon Cargo.lock"
+              chosen = max(compat, key=lambda c: parse_ver(c["version"]))["version"]
+              cargo_txt = re.sub(
+                  rf'^({re.escape(dep_name)}\s*=\s*"=)([^"]+)(")',
+                  rf'\g<1>{chosen}\g<3>',
+                  cargo_txt,
+                  flags=re.MULTILINE,
+              )
+          (src / "Cargo.toml").write_text(cargo_txt, encoding="utf-8")
+          print("sync_needed=true")
+          PY
+          )"
+
+          if [ "${SYNC_RES}" = "sync_needed=true" ]; then
+            echo "Custom HORIZON_SHA=${HORIZON_SHA}: regenerating staged Cargo.lock pinned to .horizon-upstream/Cargo.lock"
+            INERT="$(mktemp -d)"
+            python3 - <<PY
+          import re
+          from pathlib import Path
+          src = Path("${RUNNER_TEMP}") / "mod-native-src"
+          txt = (src / "Cargo.toml").read_text(encoding="utf-8")
+          txt = re.sub(r'^horizon-mod-api\s*=.*\n', '', txt, flags=re.MULTILINE)
+          txt += '\n[workspace]\n[lib]\npath = "inert.rs"\n'
+          Path("${INERT}/Cargo.toml").write_text(txt, encoding="utf-8")
+          Path("${INERT}/Cargo.lock").write_text(Path(".horizon-upstream/Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
+          Path("${INERT}/inert.rs").write_text("", encoding="utf-8")
+          PY
+            cargo +${RUST_VERSION} metadata --manifest-path "${INERT}/Cargo.toml" --format-version 1 > /dev/null
+            cp "${INERT}/Cargo.lock" "${SRC}/Cargo.lock"
+            rm -rf "${INERT}"
+          fi
+
+      - name: Validate staged mod-native Cargo.lock against Horizon Cargo.lock & inert Cargo metadata
+        run: |
+          SRC="${RUNNER_TEMP}/mod-native-src"
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          src = Path(os.environ["RUNNER_TEMP"]) / "mod-native-src"
+          cargo_toml = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
           assert "workspace" not in cargo_toml, "mod-native Cargo.toml must not declare [workspace]"
           assert "patch" not in cargo_toml, "mod-native Cargo.toml must not declare [patch]"
           assert "replace" not in cargo_toml, "mod-native Cargo.toml must not declare [replace]"
           assert "features" not in cargo_toml, "mod-native Cargo.toml must not declare [features]"
-          assert not Path("mod-native/build.rs").exists(), "mod-native must not have build.rs"
+          assert not (src / "build.rs").exists(), "mod-native must not have build.rs"
           api_dep = cargo_toml["dependencies"]["horizon-mod-api"]
           assert api_dep == {"path": ".horizon/sdk/api/crates/horizon-mod-api"}, f"Bad SDK dep: {api_dep}"
 
-          mod_lock = tomllib.loads(Path("mod-native/Cargo.lock").read_text(encoding="utf-8"))
+          mod_lock = tomllib.loads((src / "Cargo.lock").read_text(encoding="utf-8"))
           hzn_lock = tomllib.loads(Path(".horizon-upstream/Cargo.lock").read_text(encoding="utf-8"))
           hzn_map = {(p["name"], p["version"]): p for p in hzn_lock["package"]}
 
@@ -100,19 +198,20 @@ jobs:
                       if len(parts) < 2 or m["version"] == parts[1]
                   ]
                   assert len(matches) == 1, f"Dependency {d!r} in {p['name']} resolved {len(matches)} times"
-          print("Validated mod-native/Cargo.lock cleanly against Horizon Cargo.lock.")
+          print("Validated staged mod-native Cargo.lock cleanly against Horizon Cargo.lock.")
           PY
 
-          # Verify Cargo --locked accepts mod-native/Cargo.lock on an inert SDK-stripped copy (like horizon-launcher native-lock)
+          # Verify Cargo --locked accepts staged Cargo.lock on an inert SDK-stripped copy (like horizon-launcher native-lock)
           INERT="$(mktemp -d)"
           python3 - <<PY
           import re
           from pathlib import Path
-          txt = Path("mod-native/Cargo.toml").read_text(encoding="utf-8")
+          src = Path("${RUNNER_TEMP}") / "mod-native-src"
+          txt = (src / "Cargo.toml").read_text(encoding="utf-8")
           txt = re.sub(r'^horizon-mod-api\s*=.*\n', '', txt, flags=re.MULTILINE)
           txt += '\n[workspace]\n[lib]\npath = "inert.rs"\n'
           Path("${INERT}/Cargo.toml").write_text(txt, encoding="utf-8")
-          Path("${INERT}/Cargo.lock").write_text(Path("mod-native/Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
+          Path("${INERT}/Cargo.lock").write_text((src / "Cargo.lock").read_text(encoding="utf-8"), encoding="utf-8")
           Path("${INERT}/inert.rs").write_text("", encoding="utf-8")
           PY
           cargo +${RUST_VERSION} metadata --manifest-path "${INERT}/Cargo.toml" --locked --format-version 1 > /dev/null
@@ -137,10 +236,11 @@ jobs:
 
       - name: Stage test workspace for mod-native clippy & unit tests
         run: |
+          SRC="${RUNNER_TEMP}/mod-native-src"
           STAGE=".horizon-upstream/.mod-native-test"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
-          cp -R mod-native/Cargo.toml mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
+          cp -R "${SRC}/Cargo.toml" "${SRC}/horizon-mod.toml" "${SRC}/icon.png" "${SRC}/assets" "${SRC}/src" "${STAGE}/"
           python3 - <<'PY'
           from pathlib import Path
           p = Path(".horizon-upstream/.mod-native-test/Cargo.toml")
@@ -188,20 +288,19 @@ jobs:
           rm -f /tmp/libaudio_backend_win.rlib
 
       - name: Stage unmodified native .hmod project, scan uses.json & pack via Package::pack_directory_with
-        env:
-          HORIZON_REF: ${{ steps.hzn.outputs.ref }}
         run: |
           set -o pipefail
+          SRC="${RUNNER_TEMP}/mod-native-src"
           STAGE="${RUNNER_TEMP}/mod-native-pack"
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}"
-          cp -R mod-native/Cargo.toml mod-native/Cargo.lock mod-native/horizon-mod.toml mod-native/icon.png mod-native/assets mod-native/src "${STAGE}/"
+          cp -R "${SRC}/Cargo.toml" "${SRC}/Cargo.lock" "${SRC}/horizon-mod.toml" "${SRC}/icon.png" "${SRC}/LICENSE" "${SRC}/assets" "${SRC}/src" "${STAGE}/"
 
           .horizon-upstream/target/release/horizon-stage uses \
             "${RUNNER_TEMP}/surface.json" \
             "${STAGE}" \
             --json "${RUNNER_TEMP}/uses.json" \
-            --made-for "${HORIZON_REF}"
+            --made-for "${HORIZON_SHA}"
           test -s "${RUNNER_TEMP}/uses.json"
 
           .horizon-upstream/target/release/horizon-stage fits \
@@ -267,8 +366,6 @@ jobs:
           fi
 
       - name: Validate native .hmod package via cargo horizon-mod check & zip inspection
-        env:
-          HORIZON_REF: ${{ steps.hzn.outputs.ref }}
         run: |
           export PATH="${PWD}/.horizon-upstream/target/release:${PATH}"
           HMOD="${RUNNER_TEMP}/mod-native-pack/target/horizon-mod/${MOD_ID}.hmod"
@@ -281,17 +378,18 @@ jobs:
           import json, os, tomllib, zipfile
           from pathlib import Path
 
-          horizon_ref = os.environ["HORIZON_REF"]
-          manifest = tomllib.loads(Path("mod-native/horizon-mod.toml").read_text(encoding="utf-8"))
+          horizon_ref = os.environ["HORIZON_SHA"]
+          manifest = tomllib.loads((Path(os.environ["RUNNER_TEMP"]) / "mod-native-src/horizon-mod.toml").read_text(encoding="utf-8"))
           assert manifest["native"]["horizon"] == horizon_ref, (manifest["native"]["horizon"], horizon_ref)
           mixins_rev = manifest["native"]["mixins"]
 
           payload = json.load(open("check-report.json", "r", encoding="utf-8"))
           assert payload.get("ok") is True, f"Check failed: {payload}"
           report = payload.get("report", payload)
+          assert not report.get("warnings"), f"Unexpected horizon-mod check warnings: {report.get('warnings')}"
           assert report.get("kind") == "native-mod", f"Expected native-mod, got: {payload}"
           assert report.get("id") == "hzn_voice", f"Unexpected id: {payload}"
-          assert report.get("version") == "0.2.3", f"Unexpected version: {payload}"
+          assert report.get("version") == manifest["version"], f"Unexpected version: {payload}"
           assert report.get("api") == f"native-1/{horizon_ref}/{mixins_rev}", f"Unexpected api: {payload}"
           assert report.get("wasm") is False, f"Expected wasm=false, got: {payload}"
 
@@ -306,6 +404,7 @@ jobs:
                   "Cargo.toml",
                   "Cargo.lock",
                   "uses.json",
+                  "LICENSE",
                   "icon.png",
                   "assets/hzn_voice/lang/en_us.json",
                   "src/lib.rs",
