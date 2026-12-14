@@ -118,7 +118,7 @@ jobs:
             cp ".node-dl/${NODE_DIR}/bin/node" "${STAGE}/runtime/node"
             chmod +x "${STAGE}/runtime/node"
           else
-            unzip -q "${ARCHIVE}" -d .node-dl
+            7z x -y "${ARCHIVE}" -o.node-dl > /dev/null
             cp ".node-dl/${NODE_DIR}/node.exe" "${STAGE}/runtime/node.exe"
           fi
           cp ".node-dl/${NODE_DIR}/LICENSE" "${STAGE}/runtime/LICENSE"
