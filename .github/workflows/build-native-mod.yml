@@ -10,13 +10,13 @@ on:
       horizon_ref:
         description: "horizon-rust/horizon commit SHA or branch to build against"
         required: false
-        default: "7ec3f5b46c2cd06bff377e8080bffef3e7edff19"
+        default: "c666da0ce8ba97d5542e9d321d40f9df10455e29"
   workflow_call:
 
 env:
   MOD_ID: hzn_voice
   HORIZON_REPO: https://github.com/horizon-rust/horizon.git
-  DEFAULT_HORIZON_REF: 7ec3f5b46c2cd06bff377e8080bffef3e7edff19
+  DEFAULT_HORIZON_REF: c666da0ce8ba97d5542e9d321d40f9df10455e29
 
 jobs:
   build-native-mod:
@@ -225,7 +225,7 @@ jobs:
             -p cargo-horizon-mod
           cargo +${RUST_VERSION} build --release \
             --manifest-path .horizon-upstream/Cargo.toml \
-            -p horizon-mod-api-gen --bin horizon-stage
+            -p horizon-stage --bin horizon-stage
 
       - name: Export Horizon API surface.json
         run: |
