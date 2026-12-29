@@ -10,13 +10,13 @@ on:
       horizon_ref:
         description: "horizon-rust/horizon commit SHA or branch to build against"
         required: false
-        default: "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+        default: "a397caeaceaf33013856fcc42e439022effa5edb"
   workflow_call:
 
 env:
   MOD_ID: hzn_voice
   HORIZON_REPO: https://github.com/horizon-rust/horizon.git
-  DEFAULT_HORIZON_REF: c666da0ce8ba97d5542e9d321d40f9df10455e29
+  DEFAULT_HORIZON_REF: a397caeaceaf33013856fcc42e439022effa5edb
 
 jobs:
   build-native-mod:

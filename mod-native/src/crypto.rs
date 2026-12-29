@@ -302,7 +302,7 @@ mod tests {
             assert_eq!(dec, pt);
         }
 
-        let bad = encrypt_svc_payload(&key, b"short", SvcCipherMode::Cbc).unwrap();
+        let bad = encrypt_aes_128_cbc_with_iv(&key, &[0x11u8; 16], b"short");
         let mut corrupted = bad.clone();
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;

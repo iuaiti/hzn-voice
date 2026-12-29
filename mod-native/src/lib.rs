@@ -1,8 +1,9 @@
-//! Horizon Voice (`hzn_voice`) — Full Native Horizon HMod (`api = "0.2"`, MC `26.3`).
+//! Horizon Voice (`hzn_voice`) — Full Native Horizon HMod (`api = "0.2"`, MC `26.4.1`).
 //!
 //! Runs completely inside Horizon Rust as a single `.hmod` dynamic library with zero
 //! Node.js Companion, zero proxy, and zero File IPC:
-//! - Direct `minecraft:register` + `voicechat:*` plugin channel handshake
+//! - Direct `minecraft:register` + `voicechat:*` plugin channel handshake (SVC 2.6.x v20 default)
+//! - Persistent settings across full game restarts (`.horizon-mod-data` + `config/hzn_voice/config.toml`)
 //! - Built-in UDP socket transport with AES-128-GCM (v20/v21) & AES-128-CBC (v18)
 //! - Pure-Rust Opus codec (`rusty-opus`) + runtime-loaded native OS audio I/O
 //! - 3D spatial stereo panning, VAD/PTT, Voice HUD, Name Tag Icons, and Voice Menu (V)
@@ -20,14 +21,16 @@ mod wire;
 use audio_engine::{ActivationMode, ControlSnapshot, SpatialSnapshot};
 use mod_api::{
     BlockEntityDrawContext, ClientHost, ClientPacketEvent, ClientPlayerLoggingOutEvent,
-    ClientTickPostEvent, Corner, Flow, Hooks, HudMode, Identifier, KeyRegistration, Registrar,
-    RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent, ScreenCharTypedPreEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
-    ServerboundPlayPacket, SettingChangedEvent, SettingSpec, Text,
+    ClientStoppingEvent, ClientTickPostEvent, ConfigPath, Corner, Flow, Hooks, HudMode, Identifier,
+    KeyRegistration, Registrar, RegistrationContext, RenderGuiPostEvent, RenderPlayerPostEvent,
+    ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenRenderPostEvent, ServerboundPlayPacket, SettingChangedEvent, SettingSpec, Text,
 };
 use spatial::{ListenerPose, Vec3};
 use state::{
-    KEY_DEAFEN, KEY_MENU, KEY_MUTE, KEY_PTT, KEY_WHISPER, MOD_ID, OutgoingMenuCommand, VoiceState,
+    CONFIG_FILE_PATH, DEFAULT_GROUP_NAME, KEY_DEAFEN, KEY_MENU, KEY_MUTE, KEY_PTT, KEY_WHISPER,
+    MAX_GROUP_NAME_UTF16, MOD_ID, OutgoingMenuCommand, VoiceState, parse_config_toml,
+    sanitize_group_name,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,6 +51,8 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
     mic_gain: 1.0,
     svc_compat_choice: 0,
     settings_loaded: false,
+    has_ever_loaded_settings: false,
+    settings_dirty: false,
     muted: false,
     deafened: false,
     mic_test: false,
@@ -56,7 +61,7 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
     whispering: false,
     status: svc_client::VoiceStatusSnapshot {
         connected: false,
-        compat_version: 21,
+        compat_version: 20,
         server_host: None,
         self_uuid: None,
         backend_name: String::new(),
@@ -95,9 +100,58 @@ fn with_state<R>(f: impl FnOnce(&mut VoiceState) -> R) -> R {
     f(&mut guard)
 }
 
-fn pull_settings(host: &dyn ClientHost, st: &mut VoiceState) {
+fn write_config_toml_mirror(host: &dyn ClientHost, st: &VoiceState) {
+    if let Ok(path) = ConfigPath::new(CONFIG_FILE_PATH) {
+        let toml = st.to_config_toml();
+        let _ = host.config_files().write(&path, toml.as_bytes());
+    }
+}
+
+fn persist_settings(host: &dyn ClientHost, st: &mut VoiceState) {
+    let bool_str = |v: bool| if v { "true" } else { "false" };
+    host.set_setting(MOD_ID, "enabled", bool_str(st.enabled));
+    host.set_setting(MOD_ID, "muted", bool_str(st.muted));
+    host.set_setting(MOD_ID, "deafened", bool_str(st.deafened));
+    host.set_setting(MOD_ID, "ptt_toggle", bool_str(st.ptt_toggle));
+    host.set_setting(MOD_ID, "hud_visible", bool_str(st.hud_visible));
+    host.set_setting(MOD_ID, "nametag_icons", bool_str(st.nametag_icons));
+    host.set_setting(
+        MOD_ID,
+        "activation_mode",
+        if st.activation_mode == ActivationMode::Ptt {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    host.set_setting(
+        MOD_ID,
+        "vad_threshold",
+        &format!("{}", st.vad_threshold_db.clamp(-60.0, -10.0).round() as i32),
+    );
+    host.set_setting(
+        MOD_ID,
+        "mic_gain",
+        &format!("{:.2}", st.mic_gain.clamp(0.25, 3.0)),
+    );
+    host.set_setting(MOD_ID, "svc_compat", &st.svc_compat_choice.min(3).to_string());
+    let clean_group = st.sanitized_group_name();
+    host.set_setting(MOD_ID, "group_name", &clean_group);
+    host.set_setting(MOD_ID, "group_type", &(st.group_type_idx % 3).to_string());
+    write_config_toml_mirror(host, st);
+    st.settings_dirty = false;
+}
+
+/// Reads all settings directly from Horizon's stored settings (used after Options > Mods edits).
+fn pull_settings_from_host(host: &dyn ClientHost, st: &mut VoiceState) {
     if let Some(v) = host.setting_bool("enabled") {
         st.enabled = v;
+    }
+    if let Some(v) = host.setting_bool("muted") {
+        st.muted = v;
+    }
+    if let Some(v) = host.setting_bool("deafened") {
+        st.deafened = v;
     }
     if let Some(v) = host.setting_bool("ptt_toggle") {
         st.ptt_toggle = v;
@@ -122,7 +176,117 @@ fn pull_settings(host: &dyn ClientHost, st: &mut VoiceState) {
         st.mic_gain = v.clamp(0.25, 3.0) as f32;
     }
     if let Some(v) = host.setting_choice("svc_compat") {
-        st.svc_compat_choice = v as usize;
+        st.svc_compat_choice = (v as usize).min(3);
+    }
+    if let Some(v) = host.setting_text("group_name") {
+        st.group_name_input = sanitize_group_name(&v);
+    }
+    if let Some(v) = host.setting_choice("group_type") {
+        st.group_type_idx = (v as usize) % 3;
+    }
+}
+
+/// Loads settings from Horizon's `.horizon-mod-data` store, falling back per-key to
+/// `config/hzn_voice/config.toml` when a key has not yet been stored in Horizon settings.
+fn load_settings(host: &dyn ClientHost, st: &mut VoiceState) {
+    pull_settings_from_host(host, st);
+
+    let config_bytes = ConfigPath::new(CONFIG_FILE_PATH)
+        .ok()
+        .and_then(|p| host.config_files().read(&p).ok());
+    let file_missing = config_bytes.is_none();
+    let mut restored_any = false;
+
+    if let Some(bytes) = config_bytes
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        let parsed = parse_config_toml(text);
+        if host.setting(MOD_ID, "enabled").is_none()
+            && let Some(v) = parsed.enabled
+        {
+            st.enabled = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "muted").is_none()
+            && let Some(v) = parsed.muted
+        {
+            st.muted = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "deafened").is_none()
+            && let Some(v) = parsed.deafened
+        {
+            st.deafened = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "ptt_toggle").is_none()
+            && let Some(v) = parsed.ptt_toggle
+        {
+            st.ptt_toggle = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "hud_visible").is_none()
+            && let Some(v) = parsed.hud_visible
+        {
+            st.hud_visible = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "nametag_icons").is_none()
+            && let Some(v) = parsed.nametag_icons
+        {
+            st.nametag_icons = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "activation_mode").is_none()
+            && let Some(v) = parsed.activation_mode
+        {
+            st.activation_mode = if v == 1 {
+                ActivationMode::Ptt
+            } else {
+                ActivationMode::Vad
+            };
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "vad_threshold").is_none()
+            && let Some(v) = parsed.vad_threshold
+        {
+            st.vad_threshold_db = v.clamp(-60.0, -10.0) as f32;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "mic_gain").is_none()
+            && let Some(v) = parsed.mic_gain
+        {
+            st.mic_gain = v.clamp(0.25, 3.0) as f32;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "svc_compat").is_none()
+            && let Some(v) = parsed.svc_compat
+        {
+            st.svc_compat_choice = (v as usize).min(3);
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "group_name").is_none()
+            && let Some(v) = parsed.group_name
+        {
+            st.group_name_input = v;
+            restored_any = true;
+        }
+        if host.setting(MOD_ID, "group_type").is_none()
+            && let Some(v) = parsed.group_type
+        {
+            st.group_type_idx = (v as usize) % 3;
+            restored_any = true;
+        }
+    }
+
+    st.settings_loaded = true;
+    st.has_ever_loaded_settings = true;
+    st.settings_dirty = false;
+
+    if restored_any {
+        persist_settings(host, st);
+    } else if file_missing {
+        write_config_toml_mirror(host, st);
     }
 }
 
@@ -255,6 +419,14 @@ impl Hooks for HznVoiceNativeMod {
                 .tooltip("hzn_voice.setting.enabled.tip"),
         );
         let _ = r.register_setting(
+            SettingSpec::toggle("muted", "hzn_voice.setting.muted", false)
+                .tooltip("hzn_voice.setting.muted.tip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::toggle("deafened", "hzn_voice.setting.deafened", false)
+                .tooltip("hzn_voice.setting.deafened.tip"),
+        );
+        let _ = r.register_setting(
             SettingSpec::toggle("ptt_toggle", "hzn_voice.setting.ptt_toggle", false)
                 .tooltip("hzn_voice.setting.ptt_toggle.tip"),
         );
@@ -314,16 +486,51 @@ impl Hooks for HznVoiceNativeMod {
             )
             .tooltip("hzn_voice.setting.svc_compat.tip"),
         );
+        let _ = r.register_setting(
+            SettingSpec::text(
+                "group_name",
+                "hzn_voice.setting.group_name",
+                DEFAULT_GROUP_NAME,
+                MAX_GROUP_NAME_UTF16,
+            )
+            .tooltip("hzn_voice.setting.group_name.tip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::choice(
+                "group_type",
+                "hzn_voice.setting.group_type",
+                [
+                    "hzn_voice.setting.group_type.normal",
+                    "hzn_voice.setting.group_type.open",
+                    "hzn_voice.setting.group_type.isolated",
+                ],
+                0,
+            )
+            .tooltip("hzn_voice.setting.group_type.tip"),
+        );
     }
 
     fn setting_changed(&self, host: &mut dyn ClientHost, _: &mut SettingChangedEvent<'_>) {
         let compat = with_state(|st| {
-            pull_settings(host, st);
+            pull_settings_from_host(host, st);
             st.settings_loaded = true;
+            st.has_ever_loaded_settings = true;
+            st.settings_dirty = false;
+            write_config_toml_mirror(host, st);
             push_control_to_svc(st);
             PreferredCompat::from_choice(st.svc_compat_choice)
         });
         svc().set_preferred_compat(compat);
+    }
+
+    fn client_stopping(&self, host: &mut dyn ClientHost, _: &mut ClientStoppingEvent) {
+        with_state(|st| {
+            if st.has_ever_loaded_settings || st.settings_dirty {
+                persist_settings(host, st);
+            }
+            st.reset_session();
+        });
+        svc().end_session();
     }
 
     fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
@@ -361,10 +568,15 @@ impl Hooks for HznVoiceNativeMod {
 
     fn client_player_logging_out(
         &self,
-        _host: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         _: &mut ClientPlayerLoggingOutEvent,
     ) {
-        with_state(VoiceState::reset_session);
+        with_state(|st| {
+            if st.settings_dirty {
+                persist_settings(host, st);
+            }
+            st.reset_session();
+        });
         svc().end_session();
     }
 
@@ -381,7 +593,12 @@ impl Hooks for HznVoiceNativeMod {
         let playing = host.playing();
         if !playing {
             if client_server.is_none() && svc().is_session_active() {
-                with_state(VoiceState::reset_session);
+                with_state(|st| {
+                    if st.settings_dirty {
+                        persist_settings(host, st);
+                    }
+                    st.reset_session();
+                });
                 svc().end_session();
             }
             let close_menu = with_state(|st| {
@@ -420,11 +637,11 @@ impl Hooks for HznVoiceNativeMod {
 
         let preferred_compat = with_state(|st| {
             if !st.settings_loaded {
-                pull_settings(host, st);
-                st.settings_loaded = true;
+                load_settings(host, st);
             }
             PreferredCompat::from_choice(st.svc_compat_choice)
         });
+        svc().set_preferred_compat(preferred_compat);
 
         match client_server {
             Some(cs) if cs.integrated_local => {
@@ -442,16 +659,19 @@ impl Hooks for HznVoiceNativeMod {
         let mut close_menu = false;
 
         let spatial_snap = with_state(|st| {
-            if host.mod_screen() != Some(MOD_ID) && st.mic_test {
+            let menu_open = host.mod_screen() == Some(MOD_ID);
+            if !menu_open && st.mic_test {
                 st.mic_test = false;
             }
             st.update_ptt(ptt_down, playing);
             st.whispering = whisper_down && playing;
             if mute_toggled {
                 st.muted = !st.muted;
+                st.settings_dirty = true;
             }
             if deafen_toggled {
                 st.deafened = !st.deafened;
+                st.settings_dirty = true;
             }
             if open_menu_click && playing {
                 st.ptt_latched = false;
@@ -461,6 +681,9 @@ impl Hooks for HznVoiceNativeMod {
             if st.close_menu_requested {
                 st.close_menu_requested = false;
                 close_menu = true;
+            }
+            if st.settings_dirty && (!menu_open || close_menu || mute_toggled || deafen_toggled) {
+                persist_settings(host, st);
             }
             push_control_to_svc(st);
 
@@ -603,13 +826,19 @@ impl Hooks for HznVoiceNativeMod {
         if host.mod_screen() != Some(MOD_ID) || event.button != 0 {
             return Flow::Continue;
         }
-        let (handled, cmd) = with_state(|st| {
-            let res = st.handle_menu_click(event.screen.mouse);
-            if res.0 {
+        let (handled, cmd, compat) = with_state(|st| {
+            let (handled, cmd) = st.handle_menu_click(event.screen.mouse);
+            if handled {
+                if st.settings_dirty {
+                    persist_settings(host, st);
+                }
                 push_control_to_svc(st);
             }
-            res
+            (handled, cmd, PreferredCompat::from_choice(st.svc_compat_choice))
         });
+        if handled {
+            svc().set_preferred_compat(compat);
+        }
         match cmd {
             OutgoingMenuCommand::None => {}
             OutgoingMenuCommand::CreateGroup { name, group_type } => {
@@ -634,12 +863,19 @@ impl Hooks for HznVoiceNativeMod {
             return Flow::Continue;
         }
         if event.key == "key.keyboard.escape" {
-            with_state(|st| st.close_menu_requested = true);
+            with_state(|st| {
+                if st.settings_dirty {
+                    persist_settings(host, st);
+                }
+                st.close_menu_requested = true;
+            });
             return Flow::Cancel;
         }
         if event.key == "key.keyboard.backspace" {
             with_state(|st| {
-                st.group_name_input.pop();
+                if st.group_name_input.pop().is_some() {
+                    st.settings_dirty = true;
+                }
             });
             return Flow::Cancel;
         }
@@ -656,8 +892,10 @@ impl Hooks for HznVoiceNativeMod {
         }
         if !event.c.is_control() {
             with_state(|st| {
-                if st.group_name_input.chars().count() < 24 {
+                let current_units: usize = st.group_name_input.encode_utf16().count();
+                if current_units + event.c.len_utf16() <= MAX_GROUP_NAME_UTF16 {
                     st.group_name_input.push(event.c);
+                    st.settings_dirty = true;
                 }
             });
             return Flow::Cancel;

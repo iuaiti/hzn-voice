@@ -26,7 +26,7 @@
    - Licenses: MIT / Apache-2.0 (build and development tooling only).
 
 6. **Horizon Mod API (`horizon-mod-api`)**
-   - Upstream: https://github.com/horizon-rust/horizon (pinned commit `c666da0ce8ba97d5542e9d321d40f9df10455e29`)
+   - Upstream: https://github.com/horizon-rust/horizon (pinned commit `a397caeaceaf33013856fcc42e439022effa5edb`)
    - Compiled against upstream SDK during GitHub Actions `build-mod.yml` / `build-native-mod.yml`.
 
 7. **Protocol Research References**

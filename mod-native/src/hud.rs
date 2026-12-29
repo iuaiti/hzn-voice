@@ -1,6 +1,7 @@
 //! Clean-room Voice HUD, 3D nametag speaker icon geometry, and interactive Voice Menu (V).
 
 use crate::state::{ClickRegion, MOD_VERSION, MenuAction, VoiceState};
+use crate::svc_client::PreferredCompat;
 use mod_api::{Corner, Corners, DrawContext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +209,8 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     st.menu_regions.clear();
 
     draw.fill([0.0, 0.0, sw, sh], 0x9902_0617);
-    let pw = (sw - 40.0).clamp(320.0, 520.0);
-    let ph = (sh - 36.0).clamp(220.0, 320.0);
+    let pw = (sw - 40.0).clamp(340.0, 520.0);
+    let ph = (sh - 36.0).clamp(248.0, 348.0);
     let px = ((sw - pw) * 0.5).floor();
     let py = ((sh - ph) * 0.5).floor();
 
@@ -230,14 +231,14 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         )
     } else {
         format!(
-            "Horizon Voice v{MOD_VERSION} (Native · {}) - Waiting for Voice Server",
-            status.backend_name
+            "Horizon Voice v{MOD_VERSION} (SVC v{} · {}) - Waiting for Voice Server",
+            status.compat_version, status.backend_name
         )
     };
     draw.text(&title, [px + 12.0, py + 10.0], 0xFF38_BDF8, true);
 
     let bw = (pw - 48.0) / 5.0;
-    let by = py + 28.0;
+    let by = py + 26.0;
     let act_mode = st.activation_mode.as_str();
     draw_button(
         draw,
@@ -285,7 +286,7 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         MenuAction::ToggleMicTest,
     );
 
-    let meter_y = py + 56.0;
+    let meter_y = py + 52.0;
     let meter_w = pw - 24.0;
     draw.fill([px + 12.0, meter_y, meter_w, 8.0], 0xFF1E_293B);
     let norm = ((status.mic_level_db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -301,7 +302,77 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         draw.fill([vad_x, meter_y - 1.0, 2.0, 10.0], 0xFFFB_BF24);
     }
 
-    let gy = py + 72.0;
+    // Quick persistent config row: VAD threshold, Mic Gain, and SVC Protocol (2.6.x default)
+    let cy = py + 66.0;
+    let mut cx = px + 12.0;
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [cx, cy, 18.0, 18.0],
+        "-",
+        false,
+        mouse,
+        MenuAction::AdjustVad(-2.0),
+    );
+    cx += 20.0;
+    draw.fill([cx, cy, 66.0, 18.0], 0xFF02_0617);
+    let vad_txt = format!("VAD {}dB", st.vad_threshold_db.round() as i32);
+    let vad_tx = cx + ((66.0 - draw.text_width(&vad_txt)) * 0.5).max(2.0);
+    draw.text(&vad_txt, [vad_tx, cy + 5.0], 0xFFFB_BF24, false);
+    cx += 68.0;
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [cx, cy, 18.0, 18.0],
+        "+",
+        false,
+        mouse,
+        MenuAction::AdjustVad(2.0),
+    );
+    cx += 26.0;
+
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [cx, cy, 18.0, 18.0],
+        "-",
+        false,
+        mouse,
+        MenuAction::AdjustMicGain(-0.10),
+    );
+    cx += 20.0;
+    draw.fill([cx, cy, 64.0, 18.0], 0xFF02_0617);
+    let gain_txt = format!("Gain {}%", (st.mic_gain * 100.0).round() as i32);
+    let gain_tx = cx + ((64.0 - draw.text_width(&gain_txt)) * 0.5).max(2.0);
+    draw.text(&gain_txt, [gain_tx, cy + 5.0], 0xFFE2_E8F0, false);
+    cx += 66.0;
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [cx, cy, 18.0, 18.0],
+        "+",
+        false,
+        mouse,
+        MenuAction::AdjustMicGain(0.10),
+    );
+    cx += 26.0;
+
+    let proto_w = (px + pw - 12.0 - cx).max(90.0);
+    let proto_label = format!(
+        "SVC: {}",
+        PreferredCompat::from_choice(st.svc_compat_choice).short_label()
+    );
+    draw_button(
+        draw,
+        &mut st.menu_regions,
+        [cx, cy, proto_w, 18.0],
+        &proto_label,
+        st.svc_compat_choice == 2,
+        mouse,
+        MenuAction::CycleSvcCompat,
+    );
+
+    let gy = py + 90.0;
     let input_rect = [px + 12.0, gy, pw - 196.0, 20.0];
     draw.fill(input_rect, 0xFF02_0617);
     draw.text(
@@ -339,8 +410,11 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         MenuAction::LeaveGroup,
     );
 
-    let list_y = py + 102.0;
+    let list_y = py + 118.0;
     let col_w = (pw - 32.0) * 0.5;
+    let list_bottom = py + ph - 34.0;
+    let max_groups = (((list_bottom - (list_y + 14.0)) / 20.0).floor() as usize).clamp(1, 6);
+    let max_players = (((list_bottom - (list_y + 14.0)) / 14.0).floor() as usize).clamp(1, 8);
     let groups_heading = if status.connected && !status.groups_enabled {
         "Voice Groups (off)"
     } else {
@@ -349,7 +423,7 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
     draw.text(groups_heading, [px + 12.0, list_y], 0xFF94_A3B8, true);
     draw.text("Players", [px + 20.0 + col_w, list_y], 0xFF94_A3B8, true);
 
-    for (idx, grp) in status.groups.iter().take(6).enumerate() {
+    for (idx, grp) in status.groups.iter().take(max_groups).enumerate() {
         let ry = list_y + 14.0 + (idx as f32) * 20.0;
         let in_mine = status.my_group_id.as_deref() == Some(grp.id.as_str());
         let pw_prefix = if grp.has_password { "[PW] " } else { "" };
@@ -365,7 +439,7 @@ pub fn draw_voice_menu(draw: &mut dyn DrawContext, mouse: [f32; 2], st: &mut Voi
         );
     }
 
-    for (idx, p) in status.players.iter().take(8).enumerate() {
+    for (idx, p) in status.players.iter().take(max_players).enumerate() {
         let ry = list_y + 14.0 + (idx as f32) * 14.0;
         let talking = st.is_talking(&p.uuid);
         let tag = if talking {

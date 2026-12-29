@@ -212,6 +212,12 @@ pub fn decode_secret_packet(buf: &[u8], compatibility_version: i32) -> Result<Sv
     let groups_enabled = r.read_bool()?;
     let voice_host = r.read_string(32767)?;
     let _allow_recording = r.read_bool()?;
+    if r.remaining() != 0 {
+        return Err(format!(
+            "Unexpected {} trailing bytes in SVC secret packet (v{compatibility_version})",
+            r.remaining()
+        ));
+    }
 
     Ok(SvcSecretData {
         secret,
@@ -798,6 +804,10 @@ mod tests {
         assert_eq!(dec20.connection_id, player);
         assert_eq!(dec20.server_port, 25108);
         assert_eq!(dec20.voice_host, "voice.example.com:24455");
+
+        // Strict length/layout checks prevent v20/v21 cross-misinterpretation.
+        assert!(decode_secret_packet(&raw20, 21).is_err());
+        assert!(decode_secret_packet(&raw21, 20).is_err());
     }
 
     #[test]

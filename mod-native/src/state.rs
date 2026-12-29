@@ -5,7 +5,10 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.5";
+pub const MOD_VERSION: &str = "0.2.6";
+pub const CONFIG_FILE_PATH: &str = "hzn_voice/config.toml";
+pub const DEFAULT_GROUP_NAME: &str = "Horizon";
+pub const MAX_GROUP_NAME_UTF16: usize = 24;
 
 pub const KEY_MENU: (&str, &str, &str) = ("menu", "key.hzn_voice.menu", "key.keyboard.v");
 pub const KEY_PTT: (&str, &str, &str) = (
@@ -24,6 +27,9 @@ pub enum MenuAction {
     ToggleDeafen,
     ToggleEnabled,
     ToggleMicTest,
+    AdjustVad(f32),
+    AdjustMicGain(f32),
+    CycleSvcCompat,
     CycleGroupType,
     CreateGroup,
     JoinGroup(u128),
@@ -57,6 +63,8 @@ pub struct VoiceState {
     pub mic_gain: f32,
     pub svc_compat_choice: usize,
     pub settings_loaded: bool,
+    pub has_ever_loaded_settings: bool,
+    pub settings_dirty: bool,
 
     pub muted: bool,
     pub deafened: bool,
@@ -88,6 +96,8 @@ impl Default for VoiceState {
             mic_gain: 1.0,
             svc_compat_choice: 0,
             settings_loaded: false,
+            has_ever_loaded_settings: false,
+            settings_dirty: false,
             muted: false,
             deafened: false,
             mic_test: false,
@@ -243,18 +253,50 @@ impl VoiceState {
 
         let mut cmd = OutgoingMenuCommand::None;
         match action {
-            MenuAction::ToggleMute => self.muted = !self.muted,
+            MenuAction::ToggleMute => {
+                self.muted = !self.muted;
+                self.settings_dirty = true;
+            }
             MenuAction::ToggleActivationMode => {
                 self.activation_mode = if self.activation_mode == ActivationMode::Vad {
                     ActivationMode::Ptt
                 } else {
                     ActivationMode::Vad
                 };
+                self.settings_dirty = true;
             }
-            MenuAction::ToggleDeafen => self.deafened = !self.deafened,
-            MenuAction::ToggleEnabled => self.enabled = !self.enabled,
+            MenuAction::ToggleDeafen => {
+                self.deafened = !self.deafened;
+                self.settings_dirty = true;
+            }
+            MenuAction::ToggleEnabled => {
+                self.enabled = !self.enabled;
+                self.settings_dirty = true;
+            }
             MenuAction::ToggleMicTest => self.mic_test = !self.mic_test,
-            MenuAction::CycleGroupType => self.group_type_idx = (self.group_type_idx + 1) % 3,
+            MenuAction::AdjustVad(delta) => {
+                self.vad_threshold_db = (self.vad_threshold_db + delta).clamp(-60.0, -10.0).round();
+                self.settings_dirty = true;
+            }
+            MenuAction::AdjustMicGain(delta) => {
+                let stepped = ((self.mic_gain + delta) * 20.0).round() / 20.0;
+                self.mic_gain = stepped.clamp(0.25, 3.0);
+                self.settings_dirty = true;
+            }
+            MenuAction::CycleSvcCompat => {
+                // Cycle cleanly: Auto (2.6 first) -> 2.6 only -> 2.7 only -> 2.5 only -> Auto
+                self.svc_compat_choice = match self.svc_compat_choice {
+                    0 => 2,
+                    2 => 1,
+                    1 => 3,
+                    _ => 0,
+                };
+                self.settings_dirty = true;
+            }
+            MenuAction::CycleGroupType => {
+                self.group_type_idx = (self.group_type_idx + 1) % 3;
+                self.settings_dirty = true;
+            }
             MenuAction::CreateGroup => {
                 let name = self.group_name_input.trim().to_owned();
                 if !name.is_empty() {
@@ -271,6 +313,46 @@ impl VoiceState {
         (true, cmd)
     }
 
+    pub fn sanitized_group_name(&self) -> String {
+        sanitize_group_name(&self.group_name_input)
+    }
+
+    pub fn to_config_toml(&self) -> String {
+        let mode = if self.activation_mode == ActivationMode::Ptt {
+            1
+        } else {
+            0
+        };
+        let escaped_group = escape_toml_string(&self.sanitized_group_name());
+        format!(
+            "# Horizon Voice (hzn_voice) persistent client configuration\n\
+             enabled = {}\n\
+             muted = {}\n\
+             deafened = {}\n\
+             ptt_toggle = {}\n\
+             hud_visible = {}\n\
+             nametag_icons = {}\n\
+             activation_mode = {}\n\
+             vad_threshold = {}\n\
+             mic_gain = {:.2}\n\
+             svc_compat = {}\n\
+             group_name = \"{}\"\n\
+             group_type = {}\n",
+            self.enabled,
+            self.muted,
+            self.deafened,
+            self.ptt_toggle,
+            self.hud_visible,
+            self.nametag_icons,
+            mode,
+            self.vad_threshold_db.clamp(-60.0, -10.0).round() as i32,
+            self.mic_gain.clamp(0.25, 3.0),
+            self.svc_compat_choice.min(3),
+            escaped_group,
+            self.group_type_idx % 3,
+        )
+    }
+
     pub fn reset_session(&mut self) {
         self.settings_loaded = false;
         self.ptt_latched = false;
@@ -281,6 +363,130 @@ impl VoiceState {
         self.uuid_to_entity.clear();
         self.status = VoiceStatusSnapshot::default();
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedConfigFile {
+    pub enabled: Option<bool>,
+    pub muted: Option<bool>,
+    pub deafened: Option<bool>,
+    pub ptt_toggle: Option<bool>,
+    pub hud_visible: Option<bool>,
+    pub nametag_icons: Option<bool>,
+    pub activation_mode: Option<u32>,
+    pub vad_threshold: Option<f64>,
+    pub mic_gain: Option<f64>,
+    pub svc_compat: Option<u32>,
+    pub group_name: Option<String>,
+    pub group_type: Option<u32>,
+}
+
+pub fn sanitize_group_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let u = ch.len_utf16();
+        if units + u > MAX_GROUP_NAME_UTF16 {
+            break;
+        }
+        out.push(ch);
+        units += u;
+    }
+    if out.trim().is_empty() {
+        DEFAULT_GROUP_NAME.to_owned()
+    } else {
+        out
+    }
+}
+
+fn escape_toml_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' | 'r' | 't' => {}
+                other => out.push(other),
+            }
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+pub fn parse_config_toml(text: &str) -> ParsedConfigFile {
+    let mut cfg = ParsedConfigFile::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let parse_bool = |s: &str| match s {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        };
+        match key {
+            "enabled" => cfg.enabled = parse_bool(val),
+            "muted" => cfg.muted = parse_bool(val),
+            "deafened" => cfg.deafened = parse_bool(val),
+            "ptt_toggle" => cfg.ptt_toggle = parse_bool(val),
+            "hud_visible" => cfg.hud_visible = parse_bool(val),
+            "nametag_icons" => cfg.nametag_icons = parse_bool(val),
+            "activation_mode" => {
+                cfg.activation_mode = val.parse::<u32>().ok().filter(|&n| n <= 1);
+            }
+            "vad_threshold" => {
+                cfg.vad_threshold = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (-60.0..=-10.0).contains(n));
+            }
+            "mic_gain" => {
+                cfg.mic_gain = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (0.25..=3.0).contains(n));
+            }
+            "svc_compat" => {
+                cfg.svc_compat = val.parse::<u32>().ok().filter(|&n| n <= 3);
+            }
+            "group_name" => {
+                cfg.group_name = parse_toml_string(val).map(|s| sanitize_group_name(&s));
+            }
+            "group_type" => {
+                cfg.group_type = val.parse::<u32>().ok().filter(|&n| n <= 2);
+            }
+            _ => {}
+        }
+    }
+    cfg
 }
 
 #[cfg(test)]
@@ -372,5 +578,87 @@ mod tests {
         );
         assert_eq!(st.entity_for_uuid(num_b), Some(88));
         assert_eq!(st.resolve_player_for_render(99, "Unknown"), None);
+    }
+
+    #[test]
+    fn config_toml_round_trips_all_persistent_fields_and_sanitizes() {
+        let st = VoiceState {
+            enabled: false,
+            muted: true,
+            deafened: true,
+            ptt_toggle: true,
+            hud_visible: false,
+            nametag_icons: false,
+            activation_mode: ActivationMode::Ptt,
+            vad_threshold_db: -38.0,
+            mic_gain: 1.45,
+            svc_compat_choice: 2,
+            group_name_input: "Team \"Alpha\" \\ 1".to_owned(),
+            group_type_idx: 2,
+            ..VoiceState::default()
+        };
+
+        let toml = st.to_config_toml();
+        let parsed = parse_config_toml(&toml);
+        assert_eq!(parsed.enabled, Some(false));
+        assert_eq!(parsed.muted, Some(true));
+        assert_eq!(parsed.deafened, Some(true));
+        assert_eq!(parsed.ptt_toggle, Some(true));
+        assert_eq!(parsed.hud_visible, Some(false));
+        assert_eq!(parsed.nametag_icons, Some(false));
+        assert_eq!(parsed.activation_mode, Some(1));
+        assert_eq!(parsed.vad_threshold, Some(-38.0));
+        assert_eq!(parsed.mic_gain, Some(1.45));
+        assert_eq!(parsed.svc_compat, Some(2));
+        assert_eq!(parsed.group_name.as_deref(), Some("Team \"Alpha\" \\ 1"));
+        assert_eq!(parsed.group_type, Some(2));
+
+        // Out-of-range and malformed values are ignored cleanly.
+        let bad = parse_config_toml(
+            "enabled = maybe\nvad_threshold = 999\nmic_gain = -5\nsvc_compat = 9\ngroup_name = \"   \"\n",
+        );
+        assert_eq!(bad.enabled, None);
+        assert_eq!(bad.vad_threshold, None);
+        assert_eq!(bad.mic_gain, None);
+        assert_eq!(bad.svc_compat, None);
+        assert_eq!(bad.group_name.as_deref(), Some(DEFAULT_GROUP_NAME));
+    }
+
+    #[test]
+    fn menu_config_controls_mark_settings_dirty_and_clamp() {
+        let mut st = VoiceState::default();
+        assert!(!st.settings_dirty);
+
+        st.menu_regions = vec![
+            ClickRegion {
+                rect: [0.0, 0.0, 20.0, 20.0],
+                action: MenuAction::AdjustVad(2.0),
+            },
+            ClickRegion {
+                rect: [25.0, 0.0, 20.0, 20.0],
+                action: MenuAction::AdjustMicGain(0.1),
+            },
+            ClickRegion {
+                rect: [50.0, 0.0, 20.0, 20.0],
+                action: MenuAction::CycleSvcCompat,
+            },
+        ];
+
+        assert!(st.handle_menu_click([5.0, 5.0]).0);
+        assert_eq!(st.vad_threshold_db, -43.0);
+        assert!(st.settings_dirty);
+
+        assert!(st.handle_menu_click([30.0, 5.0]).0);
+        assert!((st.mic_gain - 1.10).abs() < 0.001);
+
+        // Auto (0) -> 2.6 only (2) -> 2.7 only (1) -> 2.5 only (3) -> Auto (0)
+        assert!(st.handle_menu_click([55.0, 5.0]).0);
+        assert_eq!(st.svc_compat_choice, 2);
+        assert!(st.handle_menu_click([55.0, 5.0]).0);
+        assert_eq!(st.svc_compat_choice, 1);
+        assert!(st.handle_menu_click([55.0, 5.0]).0);
+        assert_eq!(st.svc_compat_choice, 3);
+        assert!(st.handle_menu_click([55.0, 5.0]).0);
+        assert_eq!(st.svc_compat_choice, 0);
     }
 }

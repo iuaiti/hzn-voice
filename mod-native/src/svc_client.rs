@@ -41,11 +41,29 @@ impl PreferredCompat {
 
     pub fn candidates(self) -> &'static [i32] {
         match self {
-            Self::Auto => &[21, 20, 18],
+            // Simple Voice Chat 2.6.x (compat v20) is the primary live server protocol.
+            Self::Auto => &[20, 21, 18],
             Self::V21 => &[21],
             Self::V20 => &[20],
             Self::V18 => &[18],
         }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (2.6)",
+            Self::V21 => "2.7 (v21)",
+            Self::V20 => "2.6 (v20)",
+            Self::V18 => "2.5 (v18)",
+        }
+    }
+}
+
+fn cipher_for_compat(version: i32) -> SvcCipherMode {
+    if version <= 18 {
+        SvcCipherMode::Cbc
+    } else {
+        SvcCipherMode::Gcm
     }
 }
 
@@ -93,7 +111,7 @@ impl Default for VoiceStatusSnapshot {
     fn default() -> Self {
         Self {
             connected: false,
-            compat_version: 21,
+            compat_version: 20,
             server_host: None,
             self_uuid: None,
             backend_name: "Native".to_owned(),
@@ -202,7 +220,6 @@ struct SvcProtocolState {
     preferred_compat: PreferredCompat,
     compat_version: i32,
     cipher_mode: SvcCipherMode,
-    server_hinted_compat: bool,
     secret_requested: bool,
     registered_client_channels: bool,
     secret_data: Option<SvcSecretData>,
@@ -211,6 +228,7 @@ struct SvcProtocolState {
     udp_connected: bool,
     muted: bool,
     disabled: bool,
+    probe_order: Vec<i32>,
     probe_idx: usize,
     probe_next_at: Option<Instant>,
     reconnect_at: Option<Instant>,
@@ -236,9 +254,8 @@ impl Default for SvcProtocolState {
             session_gen: 0,
             mc_server_host: None,
             preferred_compat: PreferredCompat::Auto,
-            compat_version: 21,
+            compat_version: 20,
             cipher_mode: SvcCipherMode::Gcm,
-            server_hinted_compat: false,
             secret_requested: false,
             registered_client_channels: false,
             secret_data: None,
@@ -247,6 +264,7 @@ impl Default for SvcProtocolState {
             udp_connected: false,
             muted: false,
             disabled: false,
+            probe_order: PreferredCompat::Auto.candidates().to_vec(),
             probe_idx: 0,
             probe_next_at: None,
             reconnect_at: None,
@@ -261,7 +279,7 @@ impl Default for SvcProtocolState {
             pending_server_payloads: Vec::new(),
             udp_stop: None,
             probe_initial_delay: Duration::from_millis(400),
-            probe_retry_interval: Duration::from_millis(2000),
+            probe_retry_interval: Duration::from_millis(2500),
             reconnect_delay: Duration::from_secs(3),
         }
     }
@@ -276,9 +294,9 @@ impl SvcProtocolState {
         self.udp_connected = false;
         self.secret_requested = false;
         self.registered_client_channels = false;
-        self.server_hinted_compat = false;
         self.secret_data = None;
         self.voice_target = None;
+        self.probe_order = self.preferred_compat.candidates().to_vec();
         self.probe_idx = 0;
         self.probe_next_at = None;
         self.reconnect_at = None;
@@ -286,12 +304,8 @@ impl SvcProtocolState {
         self.players.clear();
         self.groups.clear();
         self.my_group_id = None;
-        self.compat_version = self.preferred_compat.candidates()[0];
-        self.cipher_mode = if self.compat_version <= 18 {
-            SvcCipherMode::Cbc
-        } else {
-            SvcCipherMode::Gcm
-        };
+        self.compat_version = self.probe_order[0];
+        self.cipher_mode = cipher_for_compat(self.compat_version);
         if clear_errors {
             self.last_error = None;
             self.last_notice = None;
@@ -309,11 +323,7 @@ impl SvcProtocolState {
 
     fn queue_request_secret(&mut self, version: i32) {
         self.compat_version = version;
-        self.cipher_mode = if version <= 18 {
-            SvcCipherMode::Cbc
-        } else {
-            SvcCipherMode::Gcm
-        };
+        self.cipher_mode = cipher_for_compat(version);
         self.secret_requested = true;
         self.last_notice = Some(format!("Requesting SVC handshake (v{version})"));
         self.outgoing_plugins.push_back((
@@ -631,7 +641,16 @@ impl SvcClient {
 
     pub fn set_preferred_compat(&self, preferred: PreferredCompat) {
         if let Ok(mut st) = self.state.lock() {
+            let changed = st.preferred_compat != preferred;
             st.preferred_compat = preferred;
+            if changed && st.session_kind == SessionKind::Remote && st.secret_data.is_none() {
+                st.probe_order = preferred.candidates().to_vec();
+                st.probe_idx = 0;
+                st.compat_version = st.probe_order[0];
+                st.cipher_mode = cipher_for_compat(st.compat_version);
+                st.secret_requested = false;
+                st.probe_next_at = Some(Instant::now());
+            }
         }
     }
 
@@ -664,23 +683,53 @@ impl SvcClient {
             }
             return;
         }
-        st.server_hinted_compat = true;
-        st.probe_next_at = None;
+        if st.secret_data.is_some() {
+            return;
+        }
 
         if st.preferred_compat == PreferredCompat::Auto {
-            if channels.iter().any(|c| c == "voicechat:client_state") {
-                st.compat_version = 21;
-                st.cipher_mode = SvcCipherMode::Gcm;
+            // Only switch away from 2.6.x (v20) when the server explicitly advertises the
+            // v21-only `voicechat:client_state` channel. Velocity proxies register only
+            // `voicechat:request_secret` and `voicechat:secret`, so defaulting to v20 first
+            // while keeping fallback probing enabled avoids incompatible-version lockups.
+            let desired: &[i32] = if channels.iter().any(|c| c == "voicechat:client_state") {
+                &[21, 20, 18]
             } else if channels.iter().any(|c| c == "voicechat:update_state") {
-                st.compat_version = 20;
-                st.cipher_mode = SvcCipherMode::Gcm;
+                &[20, 18, 21]
+            } else {
+                &[20, 21, 18]
+            };
+
+            if !st.secret_requested {
+                st.probe_order = desired.to_vec();
+                st.probe_idx = 0;
+                st.compat_version = st.probe_order[0];
+                st.cipher_mode = cipher_for_compat(st.compat_version);
+            } else {
+                let tried: Vec<i32> = st.probe_order[..st.probe_idx.min(st.probe_order.len())].to_vec();
+                let mut reordered = tried.clone();
+                for &cand in desired {
+                    if !tried.contains(&cand) {
+                        reordered.push(cand);
+                    }
+                }
+                st.probe_order = reordered;
+                if st.probe_idx < st.probe_order.len() && st.probe_next_at.is_none() {
+                    st.probe_next_at = Some(Instant::now() + st.probe_retry_interval);
+                }
             }
         }
 
-        if !st.secret_requested {
+        if !st.secret_requested && !st.probe_order.is_empty() {
             st.queue_register_channels();
-            let ver = st.compat_version;
+            let ver = st.probe_order[0];
             st.queue_request_secret(ver);
+            st.probe_idx = 1;
+            if st.probe_idx < st.probe_order.len() {
+                st.probe_next_at = Some(Instant::now() + st.probe_retry_interval);
+            } else {
+                st.probe_next_at = None;
+            }
         }
     }
 
@@ -701,40 +750,63 @@ impl SvcClient {
             }
             let ver = st.compat_version;
             let res: Result<(), String> = match channel {
-                "voicechat:secret" => match decode_secret_packet(data, ver) {
-                    Ok(parsed) => {
-                        st.probe_next_at = None;
-                        st.reconnect_at = None;
-                        let target = parse_voice_host(
-                            &parsed.voice_host,
-                            st.mc_server_host.as_deref().unwrap_or(""),
-                            parsed.server_port,
-                        );
-                        st.secret_data = Some(parsed.clone());
-                        st.sync_own_state();
-                        if target.0.is_empty() {
-                            st.voice_target = None;
-                            st.last_error =
-                                Some("Server address unavailable for UDP voice".to_owned());
-                        } else {
-                            st.voice_target = Some(target.clone());
-                            st.last_error = None;
-                            st.last_notice = Some(format!(
-                                "SVC secret received, connecting UDP {}:{}",
-                                target.0, target.1
-                            ));
-                            spawn_info = Some(UdpSpawnSpec {
-                                secret: parsed,
-                                target,
-                                compat: ver,
-                                cipher: st.cipher_mode,
-                                session_gen: st.session_gen,
-                            });
+                "voicechat:secret" => {
+                    let mut decoded = decode_secret_packet(data, ver).map(|parsed| (ver, parsed));
+                    if decoded.is_err() {
+                        let mut alt_versions = Vec::new();
+                        for &cand in st
+                            .probe_order
+                            .iter()
+                            .chain(st.preferred_compat.candidates().iter())
+                        {
+                            if cand != ver && !alt_versions.contains(&cand) {
+                                alt_versions.push(cand);
+                            }
                         }
-                        Ok(())
+                        for cand in alt_versions {
+                            if let Ok(parsed) = decode_secret_packet(data, cand) {
+                                decoded = Ok((cand, parsed));
+                                break;
+                            }
+                        }
                     }
-                    Err(e) => Err(e),
-                },
+                    match decoded {
+                        Ok((matched_ver, parsed)) => {
+                            st.compat_version = matched_ver;
+                            st.cipher_mode = cipher_for_compat(matched_ver);
+                            st.probe_next_at = None;
+                            st.reconnect_at = None;
+                            let target = parse_voice_host(
+                                &parsed.voice_host,
+                                st.mc_server_host.as_deref().unwrap_or(""),
+                                parsed.server_port,
+                            );
+                            st.secret_data = Some(parsed.clone());
+                            st.sync_own_state();
+                            if target.0.is_empty() {
+                                st.voice_target = None;
+                                st.last_error =
+                                    Some("Server address unavailable for UDP voice".to_owned());
+                            } else {
+                                st.voice_target = Some(target.clone());
+                                st.last_error = None;
+                                st.last_notice = Some(format!(
+                                    "SVC secret received, connecting UDP {}:{}",
+                                    target.0, target.1
+                                ));
+                                spawn_info = Some(UdpSpawnSpec {
+                                    secret: parsed,
+                                    target,
+                                    compat: matched_ver,
+                                    cipher: st.cipher_mode,
+                                    session_gen: st.session_gen,
+                                });
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 "voicechat:state" => match decode_player_state_packet(data, ver) {
                     Ok(p) => {
                         let group_str = p.group_id.map(format_uuid);
@@ -905,17 +977,15 @@ impl SvcClient {
             let now = Instant::now();
 
             if st.secret_data.is_none()
-                && !st.server_hinted_compat
                 && let Some(due) = st.probe_next_at
                 && now >= due
             {
-                let candidates = st.preferred_compat.candidates();
-                if st.probe_idx < candidates.len() {
+                if st.probe_idx < st.probe_order.len() {
                     st.queue_register_channels();
-                    let ver = candidates[st.probe_idx];
+                    let ver = st.probe_order[st.probe_idx];
                     st.queue_request_secret(ver);
                     st.probe_idx += 1;
-                    if st.probe_idx < candidates.len() {
+                    if st.probe_idx < st.probe_order.len() {
                         st.probe_next_at = Some(now + st.probe_retry_interval);
                     } else {
                         st.probe_next_at = None;
@@ -1535,7 +1605,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(versions, vec![21, 20, 18]);
+        assert_eq!(versions, vec![20, 21, 18]);
 
         let secret18 = encode_secret_packet(
             &SvcSecretData {
@@ -1669,5 +1739,134 @@ mod tests {
             Some("Not connected to a voice server")
         );
         client.end_session();
+    }
+
+    #[test]
+    fn velocity_register_without_update_state_defaults_to_v20_and_keeps_fallback() {
+        let secret = [0x77u8; 16];
+        let player_uuid = 0x1111_2222_3333_4444_8555_6666_7777_8888_u128;
+        let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp_server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let udp_port = udp_server.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_thread = Arc::clone(&stop_srv);
+
+        let srv_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_srv_thread.load(Ordering::Acquire) {
+                let Ok((len, peer)) = udp_server.recv_from(&mut buf) else {
+                    continue;
+                };
+                let Some((hdr_id, enc)) = decode_client_udp_datagram_header(&buf[..len]) else {
+                    continue;
+                };
+                assert_eq!(hdr_id, player_uuid);
+                let plain =
+                    crate::crypto::decrypt_svc_payload(&secret, &enc, SvcCipherMode::Gcm).unwrap();
+                match decode_svc_udp_inner(&plain, 20).unwrap() {
+                    SvcUdpMessage::Authenticate {
+                        player_uuid: Some(u),
+                        secret: Some(s),
+                    } => {
+                        assert_eq!(u, player_uuid);
+                        assert_eq!(s, secret);
+                        let ack = encode_server_udp_datagram(
+                            &secret,
+                            &SvcUdpMessage::AuthenticateAck { nonce: None },
+                            20,
+                            SvcCipherMode::Gcm,
+                        )
+                        .unwrap();
+                        let _ = udp_server.send_to(&ack, peer);
+                    }
+                    SvcUdpMessage::ConnectionCheck { nonce: None } => {
+                        let ack = encode_server_udp_datagram(
+                            &secret,
+                            &SvcUdpMessage::ConnectionCheckAck,
+                            20,
+                            SvcCipherMode::Gcm,
+                        )
+                        .unwrap();
+                        let _ = udp_server.send_to(&ack, peer);
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // 1) Velocity proxy registers only `voicechat:request_secret` and `voicechat:secret`.
+        let client = SvcClient::new(false);
+        client.set_test_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            Duration::from_millis(50),
+        );
+        client.ensure_remote_session(Some("127.0.0.1".to_owned()), PreferredCompat::Auto);
+        client.on_server_registered_channels(&[
+            "voicechat:request_secret".to_owned(),
+            "voicechat:secret".to_owned(),
+        ]);
+
+        let outgoing = client.tick_timers_and_drain();
+        assert_eq!(outgoing[0].0, "minecraft:register");
+        assert_eq!(outgoing[1].0, "voicechat:request_secret");
+        assert_eq!(ByteReader::new(&outgoing[1].1).read_i32().unwrap(), 20);
+
+        let secret20 = encode_secret_packet(
+            &SvcSecretData {
+                secret,
+                connection_id: player_uuid,
+                server_port: udp_port,
+                player_uuid,
+                codec: SvcCodecMode::Voip,
+                voice_chat_distance: 48.0,
+                keep_alive_ms: 1000,
+                groups_enabled: true,
+                voice_host: String::new(),
+            },
+            20,
+        );
+        client.on_server_plugin_payload("voicechat:secret", &secret20);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.get_status_snapshot().connected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(client.get_status_snapshot().connected);
+        assert_eq!(client.get_status_snapshot().compat_version, 20);
+
+        let drained = client.tick_timers_and_drain();
+        assert!(drained.iter().any(|(c, _)| c == "voicechat:update_state"));
+        client.end_session();
+
+        // 2) If a Velocity-proxied server ignores v20, fallback continues to v21 and v18.
+        let fallback = SvcClient::new(false);
+        fallback.set_test_timings(
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        );
+        fallback.ensure_remote_session(Some("127.0.0.1".to_owned()), PreferredCompat::Auto);
+        fallback.on_server_registered_channels(&[
+            "voicechat:request_secret".to_owned(),
+            "voicechat:secret".to_owned(),
+        ]);
+        let mut probed = Vec::new();
+        let probe_deadline = Instant::now() + Duration::from_secs(2);
+        while probed.len() < 3 && Instant::now() < probe_deadline {
+            for (ch, data) in fallback.tick_timers_and_drain() {
+                if ch == "voicechat:request_secret" {
+                    probed.push(ByteReader::new(&data).read_i32().unwrap());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(probed, vec![20, 21, 18]);
+        fallback.end_session();
+
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv_handle.join();
     }
 }
