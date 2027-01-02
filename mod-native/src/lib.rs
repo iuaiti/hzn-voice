@@ -11,6 +11,7 @@
 mod audio_backend;
 mod audio_engine;
 mod crypto;
+mod dsp;
 mod hud;
 mod opus_codec;
 mod spatial;
@@ -47,7 +48,7 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
     ptt_toggle: false,
     hud_visible: true,
     nametag_icons: true,
-    noise_suppression: false,
+    noise_suppression: true,
     activation_mode: ActivationMode::Vad,
     vad_threshold_db: -45.0,
     mic_gain: 1.0,
@@ -455,7 +456,7 @@ impl Hooks for HznVoiceNativeMod {
             SettingSpec::toggle(
                 "noise_suppression",
                 "hzn_voice.setting.noise_suppression",
-                false,
+                true,
             )
             .tooltip("hzn_voice.setting.noise_suppression.tip"),
         );

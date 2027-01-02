@@ -12,6 +12,7 @@ use crate::audio_backend::{
     FRAME_SAMPLES, PushSpeakerEngine, open_capture_stream, open_playback_stream,
     open_push_speaker_engine,
 };
+use crate::dsp::MicrophoneDsp;
 use crate::opus_codec::{VoiceOpusDecoder, VoiceOpusEncoder};
 use crate::spatial::{ListenerPose, Vec3, compute_distance_attenuation, compute_stereo_pan_gains};
 use crate::svc_packets::SvcCodecMode;
@@ -75,7 +76,7 @@ impl Default for ControlSnapshot {
             mic_test: false,
             vad_threshold_db: -45.0,
             mic_gain: 1.0,
-            noise_suppression: false,
+            noise_suppression: true,
             codec_mode: SvcCodecMode::Voip,
             default_voice_distance: 48.0,
         }
@@ -720,8 +721,8 @@ fn run_capture_loop(
         }
     };
 
+    let mut dsp = MicrophoneDsp::new();
     let mut volume_manager = VolumeManager::new();
-    let mut hpf = HighPass80Hz::new();
     let mut stream_opt = None;
     let mut raw = [0.0f32; FRAME_SAMPLES];
     let mut processed = [0.0f32; FRAME_SAMPLES];
@@ -783,13 +784,23 @@ fn run_capture_loop(
             active_mode = ctrl.codec_mode;
         }
 
-        // 1. Optional 80 Hz hum filter (off by default), then linear sliding peak limiter
-        //    (`VolumeManager` — exact SVC behavior, zero tanh harmonic distortion).
+        // 1. Simple-Voice-Chat-style preprocessing (`MicrophoneProcessor.java`):
+        //    - Denoiser (RNNoise if available, else built-in 512-pt STFT Wiener suppressor)
+        //      returns `speech_prob` in [0, 1] and removes stationary analog hiss/hum.
+        //    - SpeexDSP AGC (when available & enabled) levels voice to -5 dBFS without
+        //      boosting background noise (`speech_prob >= 0.95`).
+        //    - `VolumeManager` applies user `mic_gain` linearly with zero `tanh` distortion.
         processed.copy_from_slice(&raw);
-        if ctrl.noise_suppression {
-            hpf.process_in_place(&mut processed);
+        let speech_prob = dsp.denoise(&mut processed, ctrl.noise_suppression);
+        let should_adjust_gain = !ctrl.muted || ctrl.mic_test;
+        if ctrl.noise_suppression && dsp.has_agc() {
+            dsp.apply_agc(&mut processed, speech_prob, should_adjust_gain);
+            if (ctrl.mic_gain - 1.0).abs() >= 0.01 {
+                volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
+            }
+        } else {
+            volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
         }
-        volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
 
         // 2. Peak dBFS matching Simple Voice Chat's `AudioUtils.getHighestAudioLevel`.
         let db = if ctrl.disabled || (ctrl.muted && !ctrl.mic_test) {
@@ -804,6 +815,23 @@ fn run_capture_loop(
         } else if ctrl.activation_mode == ActivationMode::Ptt {
             vad_hangover = 0;
             ctrl.ptt_active
+        } else if ctrl.noise_suppression {
+            // Match `VoiceMicrophoneProcessor.java`: speech probability gate (>= 0.50)
+            // so stationary analog mic hiss never holds VAD open.
+            let speech_detected = if dsp.is_rnnoise() {
+                speech_prob >= 0.50
+            } else {
+                speech_prob >= 0.50 && db >= ctrl.vad_threshold_db
+            };
+            if speech_detected {
+                vad_hangover = VAD_HANGOVER_FRAMES;
+                true
+            } else if vad_hangover > 0 {
+                vad_hangover -= 1;
+                true
+            } else {
+                false
+            }
         } else {
             vad_gate_step(db, ctrl.vad_threshold_db, &mut vad_hangover)
         };

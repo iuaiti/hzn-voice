@@ -42,6 +42,7 @@ mod linux_imp {
     const AL_TRUE: c_int = 1;
     const AL_FORMAT_MONO16: c_int = 0x1101;
     const AL_FORMAT_STEREO16: c_int = 0x1103;
+    const AL_FORMAT_MONO_FLOAT32: c_int = 0x10010;
     const AL_SOURCE_RELATIVE: c_int = 0x0202;
     const AL_LOOPING: c_int = 0x1007;
     const AL_GAIN: c_int = 0x100A;
@@ -471,11 +472,18 @@ mod linux_imp {
     type AlSourceiFn = unsafe extern "C" fn(source: u32, param: c_int, value: c_int);
     type AlSourcefFn = unsafe extern "C" fn(source: u32, param: c_int, value: f32);
 
+    #[derive(Clone, Copy)]
+    enum AlCaptureFormat {
+        MonoF32,
+        MonoI16,
+        StereoI16,
+    }
+
     struct OpenAlCapture {
         _lib: DynLib,
         device: *mut c_void,
-        stereo: bool,
-        scratch: Vec<i16>,
+        format: AlCaptureFormat,
+        scratch_i16: Vec<i16>,
         get_integerv: AlcGetIntegervFn,
         capture_samples: AlcCaptureSamplesFn,
         capture_stop: AlcCaptureStopFn,
@@ -494,17 +502,22 @@ mod linux_imp {
             let capture_close: AlcCaptureCloseDeviceFn = lib.symbol(c"alcCaptureCloseDevice")?;
             let get_integerv: AlcGetIntegervFn = lib.symbol(c"alcGetIntegerv")?;
 
-            // Capture in STEREO16 and downmix in Rust (matching SVC's ALMicrophone stereo
-            // workaround for OpenAL Soft 1.25.x Multi2Mono crackling), falling back to MONO16.
+            // Prefer AL_FORMAT_MONO_FLOAT32 (exact match to Simple Voice Chat's ALMicrophone),
+            // falling back to MONO16 and STEREO16 if EXT_float32 is unavailable.
             let ring_samples = SAMPLE_RATE as c_int;
-            let (device, stereo) = {
-                let d = unsafe {
-                    capture_open(core::ptr::null(), SAMPLE_RATE, AL_FORMAT_STEREO16, ring_samples)
+            let (device, format) = {
+                let mf = unsafe {
+                    capture_open(
+                        core::ptr::null(),
+                        SAMPLE_RATE,
+                        AL_FORMAT_MONO_FLOAT32,
+                        ring_samples,
+                    )
                 };
-                if !d.is_null() {
-                    (d, true)
+                if !mf.is_null() {
+                    (mf, AlCaptureFormat::MonoF32)
                 } else {
-                    let m = unsafe {
+                    let m16 = unsafe {
                         capture_open(
                             core::ptr::null(),
                             SAMPLE_RATE,
@@ -512,10 +525,22 @@ mod linux_imp {
                             ring_samples,
                         )
                     };
-                    if m.is_null() {
-                        return Err("alcCaptureOpenDevice failed".to_owned());
+                    if !m16.is_null() {
+                        (m16, AlCaptureFormat::MonoI16)
+                    } else {
+                        let s16 = unsafe {
+                            capture_open(
+                                core::ptr::null(),
+                                SAMPLE_RATE,
+                                AL_FORMAT_STEREO16,
+                                ring_samples,
+                            )
+                        };
+                        if s16.is_null() {
+                            return Err("alcCaptureOpenDevice failed".to_owned());
+                        }
+                        (s16, AlCaptureFormat::StereoI16)
                     }
-                    (m, false)
                 }
             };
 
@@ -523,12 +548,16 @@ mod linux_imp {
                 capture_start(device);
             }
 
-            let scratch = vec![0i16; if stereo { FRAME_SAMPLES * 2 } else { FRAME_SAMPLES }];
+            let scratch_i16 = match format {
+                AlCaptureFormat::MonoF32 => Vec::new(),
+                AlCaptureFormat::MonoI16 => vec![0i16; FRAME_SAMPLES],
+                AlCaptureFormat::StereoI16 => vec![0i16; FRAME_SAMPLES * 2],
+            };
             Ok(Self {
                 _lib: lib,
                 device,
-                stereo,
-                scratch,
+                format,
+                scratch_i16,
                 get_integerv,
                 capture_samples,
                 capture_stop,
@@ -566,22 +595,39 @@ mod linux_imp {
                 std::thread::sleep(Duration::from_millis(5));
                 waited_ms += 5;
             }
-            unsafe {
-                (self.capture_samples)(
-                    self.device,
-                    self.scratch.as_mut_ptr().cast::<c_void>(),
-                    FRAME_SAMPLES as c_int,
-                );
-            }
-            if self.stereo {
-                for (i, dst) in out.iter_mut().enumerate() {
-                    let l = f32::from(self.scratch[i * 2]);
-                    let r = f32::from(self.scratch[i * 2 + 1]);
-                    *dst = (l + r) * (0.5 / 32768.0);
+            match self.format {
+                AlCaptureFormat::MonoF32 => unsafe {
+                    (self.capture_samples)(
+                        self.device,
+                        out.as_mut_ptr().cast::<c_void>(),
+                        FRAME_SAMPLES as c_int,
+                    );
+                },
+                AlCaptureFormat::MonoI16 => {
+                    unsafe {
+                        (self.capture_samples)(
+                            self.device,
+                            self.scratch_i16.as_mut_ptr().cast::<c_void>(),
+                            FRAME_SAMPLES as c_int,
+                        );
+                    }
+                    for (dst, &s) in out.iter_mut().zip(self.scratch_i16.iter()) {
+                        *dst = f32::from(s) / 32768.0;
+                    }
                 }
-            } else {
-                for (dst, &s) in out.iter_mut().zip(self.scratch.iter()) {
-                    *dst = f32::from(s) / 32768.0;
+                AlCaptureFormat::StereoI16 => {
+                    unsafe {
+                        (self.capture_samples)(
+                            self.device,
+                            self.scratch_i16.as_mut_ptr().cast::<c_void>(),
+                            FRAME_SAMPLES as c_int,
+                        );
+                    }
+                    for (i, dst) in out.iter_mut().enumerate() {
+                        let l = f32::from(self.scratch_i16[i * 2]);
+                        let r = f32::from(self.scratch_i16[i * 2 + 1]);
+                        *dst = (l + r) * (0.5 / 32768.0);
+                    }
                 }
             }
             Ok(())

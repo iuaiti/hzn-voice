@@ -5,7 +5,7 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.9";
+pub const MOD_VERSION: &str = "0.2.10";
 pub const CONFIG_FILE_PATH: &str = "hzn_voice/config.toml";
 pub const DEFAULT_GROUP_NAME: &str = "Horizon";
 pub const MAX_GROUP_NAME_UTF16: usize = 24;
@@ -92,7 +92,7 @@ impl Default for VoiceState {
             ptt_toggle: false,
             hud_visible: true,
             nametag_icons: true,
-            noise_suppression: false,
+            noise_suppression: true,
             activation_mode: ActivationMode::Vad,
             vad_threshold_db: -45.0,
             mic_gain: 1.0,
