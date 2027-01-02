@@ -12,7 +12,7 @@ use crate::audio_backend::{
     FRAME_SAMPLES, PushSpeakerEngine, open_capture_stream, open_playback_stream,
     open_push_speaker_engine,
 };
-use crate::dsp::MicrophoneDsp;
+use crate::dsp::{MicrophoneDsp, SPEECH_THRESHOLD};
 use crate::opus_codec::{VoiceOpusDecoder, VoiceOpusEncoder};
 use crate::spatial::{ListenerPose, Vec3, compute_distance_attenuation, compute_stereo_pan_gains};
 use crate::svc_packets::SvcCodecMode;
@@ -738,21 +738,12 @@ fn run_capture_loop(
             active_mode = ctrl.codec_mode;
         }
 
-        // 1. Simple-Voice-Chat-style preprocessing (`MicrophoneProcessor.java`):
-        //    - Denoiser (RNNoise if available, else built-in 512-pt STFT Wiener suppressor)
-        //      returns `speech_prob` in [0, 1] and removes stationary analog hiss/hum.
-        //    - SpeexDSP AGC (when available & enabled) levels voice to -5 dBFS without
-        //      boosting background noise (`speech_prob >= 0.95`).
-        //    - `VolumeManager` applies user `mic_gain` linearly with zero `tanh` distortion.
+        // 1. Real pure-Rust RNNoise neural denoising + AI VAD + speech-gated AGC
+        //    (matching Simple Voice Chat's `MicrophoneProcessor` + `VoiceMicrophoneProcessor`).
         processed.copy_from_slice(&raw);
-        let speech_prob = dsp.denoise(&mut processed, ctrl.noise_suppression);
-        let should_adjust_gain = !ctrl.muted || ctrl.mic_test;
-        if ctrl.noise_suppression && dsp.has_agc() {
-            dsp.apply_agc(&mut processed, speech_prob, should_adjust_gain);
-            if (ctrl.mic_gain - 1.0).abs() >= 0.01 {
-                volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
-            }
-        } else {
+        let allow_agc = !ctrl.muted || ctrl.mic_test;
+        let speech_prob = dsp.process_in_place(&mut processed, ctrl.noise_suppression, allow_agc);
+        if !ctrl.noise_suppression || (ctrl.mic_gain - 1.0).abs() >= 0.01 {
             volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
         }
 
@@ -769,15 +760,9 @@ fn run_capture_loop(
         } else if ctrl.activation_mode == ActivationMode::Ptt {
             vad_hangover = 0;
             ctrl.ptt_active
-        } else if ctrl.noise_suppression {
-            // Match `VoiceMicrophoneProcessor.java`: speech probability gate (>= 0.50)
-            // so stationary analog mic hiss never holds VAD open.
-            let speech_detected = if dsp.is_rnnoise() {
-                speech_prob >= 0.50
-            } else {
-                speech_prob >= 0.50 && db >= ctrl.vad_threshold_db
-            };
-            if speech_detected {
+        } else if let Some(speech) = speech_prob {
+            // Exact match to `VoiceMicrophoneProcessor.java`: RNNoise speech probability >= 0.50.
+            if speech >= SPEECH_THRESHOLD {
                 vad_hangover = VAD_HANGOVER_FRAMES;
                 true
             } else if vad_hangover > 0 {

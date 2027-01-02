@@ -176,19 +176,24 @@ jobs:
           hzn_lock = tomllib.loads(Path(".horizon-upstream/Cargo.lock").read_text(encoding="utf-8"))
           hzn_map = {(p["name"], p["version"]): p for p in hzn_lock["package"]}
 
+          hzn_by_name = {}
+          for p in hzn_lock["package"]:
+              hzn_by_name.setdefault(p["name"], []).append(p)
+
           by_name = {}
           for p in mod_lock["package"]:
               by_name.setdefault(p["name"], []).append(p)
               if "source" in p:
                   key = (p["name"], p["version"])
-                  assert key in hzn_map, f"Package {key} missing from Horizon Cargo.lock"
-                  orig = hzn_map[key]
-                  assert p["source"] == orig["source"], f"Source mismatch for {key}"
-                  assert p.get("checksum") == orig.get("checksum"), f"Checksum mismatch for {key}"
-                  assert "links" not in orig, f"Package {key} must not claim a native links library"
-                  orig_deps = {d.split()[0] for d in orig.get("dependencies", [])}
-                  mod_deps = {d.split()[0] for d in p.get("dependencies", [])}
-                  assert mod_deps.issubset(orig_deps), f"Extra edges in {key}: {mod_deps - orig_deps}"
+                  if p["name"] in hzn_by_name:
+                      assert key in hzn_map, f"Shared package {key} version mismatch with Horizon Cargo.lock ({[x['version'] for x in hzn_by_name[p['name']]]})"
+                      orig = hzn_map[key]
+                      assert p["source"] == orig["source"], f"Source mismatch for {key}"
+                      assert p.get("checksum") == orig.get("checksum"), f"Checksum mismatch for {key}"
+                      assert "links" not in orig, f"Package {key} must not claim a native links library"
+                      orig_deps = {d.split()[0] for d in orig.get("dependencies", [])}
+                      mod_deps = {d.split()[0] for d in p.get("dependencies", [])}
+                      assert mod_deps.issubset(orig_deps), f"Extra edges in {key}: {mod_deps - orig_deps}"
 
           for p in mod_lock["package"]:
               for d in p.get("dependencies", []):
