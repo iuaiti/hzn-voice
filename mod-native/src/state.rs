@@ -5,7 +5,7 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.6";
+pub const MOD_VERSION: &str = "0.2.7";
 pub const CONFIG_FILE_PATH: &str = "hzn_voice/config.toml";
 pub const DEFAULT_GROUP_NAME: &str = "Horizon";
 pub const MAX_GROUP_NAME_UTF16: usize = 24;
@@ -58,6 +58,7 @@ pub struct VoiceState {
     pub ptt_toggle: bool,
     pub hud_visible: bool,
     pub nametag_icons: bool,
+    pub noise_suppression: bool,
     pub activation_mode: ActivationMode,
     pub vad_threshold_db: f32,
     pub mic_gain: f32,
@@ -91,6 +92,7 @@ impl Default for VoiceState {
             ptt_toggle: false,
             hud_visible: true,
             nametag_icons: true,
+            noise_suppression: true,
             activation_mode: ActivationMode::Vad,
             vad_threshold_db: -45.0,
             mic_gain: 1.0,
@@ -332,6 +334,7 @@ impl VoiceState {
              ptt_toggle = {}\n\
              hud_visible = {}\n\
              nametag_icons = {}\n\
+             noise_suppression = {}\n\
              activation_mode = {}\n\
              vad_threshold = {}\n\
              mic_gain = {:.2}\n\
@@ -344,6 +347,7 @@ impl VoiceState {
             self.ptt_toggle,
             self.hud_visible,
             self.nametag_icons,
+            self.noise_suppression,
             mode,
             self.vad_threshold_db.clamp(-60.0, -10.0).round() as i32,
             self.mic_gain.clamp(0.25, 3.0),
@@ -373,6 +377,7 @@ pub struct ParsedConfigFile {
     pub ptt_toggle: Option<bool>,
     pub hud_visible: Option<bool>,
     pub nametag_icons: Option<bool>,
+    pub noise_suppression: Option<bool>,
     pub activation_mode: Option<u32>,
     pub vad_threshold: Option<f64>,
     pub mic_gain: Option<f64>,
@@ -459,6 +464,7 @@ pub fn parse_config_toml(text: &str) -> ParsedConfigFile {
             "ptt_toggle" => cfg.ptt_toggle = parse_bool(val),
             "hud_visible" => cfg.hud_visible = parse_bool(val),
             "nametag_icons" => cfg.nametag_icons = parse_bool(val),
+            "noise_suppression" => cfg.noise_suppression = parse_bool(val),
             "activation_mode" => {
                 cfg.activation_mode = val.parse::<u32>().ok().filter(|&n| n <= 1);
             }
@@ -589,6 +595,7 @@ mod tests {
             ptt_toggle: true,
             hud_visible: false,
             nametag_icons: false,
+            noise_suppression: false,
             activation_mode: ActivationMode::Ptt,
             vad_threshold_db: -38.0,
             mic_gain: 1.45,
@@ -606,6 +613,7 @@ mod tests {
         assert_eq!(parsed.ptt_toggle, Some(true));
         assert_eq!(parsed.hud_visible, Some(false));
         assert_eq!(parsed.nametag_icons, Some(false));
+        assert_eq!(parsed.noise_suppression, Some(false));
         assert_eq!(parsed.activation_mode, Some(1));
         assert_eq!(parsed.vad_threshold, Some(-38.0));
         assert_eq!(parsed.mic_gain, Some(1.45));

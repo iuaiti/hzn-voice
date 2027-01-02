@@ -46,6 +46,7 @@ static STATE: Mutex<VoiceState> = Mutex::new(VoiceState {
     ptt_toggle: false,
     hud_visible: true,
     nametag_icons: true,
+    noise_suppression: true,
     activation_mode: ActivationMode::Vad,
     vad_threshold_db: -45.0,
     mic_gain: 1.0,
@@ -115,6 +116,7 @@ fn persist_settings(host: &dyn ClientHost, st: &mut VoiceState) {
     host.set_setting(MOD_ID, "ptt_toggle", bool_str(st.ptt_toggle));
     host.set_setting(MOD_ID, "hud_visible", bool_str(st.hud_visible));
     host.set_setting(MOD_ID, "nametag_icons", bool_str(st.nametag_icons));
+    host.set_setting(MOD_ID, "noise_suppression", bool_str(st.noise_suppression));
     host.set_setting(
         MOD_ID,
         "activation_mode",
@@ -161,6 +163,9 @@ fn pull_settings_from_host(host: &dyn ClientHost, st: &mut VoiceState) {
     }
     if let Some(v) = host.setting_bool("nametag_icons") {
         st.nametag_icons = v;
+    }
+    if let Some(v) = host.setting_bool("noise_suppression") {
+        st.noise_suppression = v;
     }
     if let Some(v) = host.setting_choice("activation_mode") {
         st.activation_mode = if v == 1 {
@@ -237,6 +242,12 @@ fn load_settings(host: &dyn ClientHost, st: &mut VoiceState) {
             st.nametag_icons = v;
             restored_any = true;
         }
+        if host.setting(MOD_ID, "noise_suppression").is_none()
+            && let Some(v) = parsed.noise_suppression
+        {
+            st.noise_suppression = v;
+            restored_any = true;
+        }
         if host.setting(MOD_ID, "activation_mode").is_none()
             && let Some(v) = parsed.activation_mode
         {
@@ -305,6 +316,7 @@ fn build_control_snapshot(
         mic_test: st.mic_test,
         vad_threshold_db: st.vad_threshold_db,
         mic_gain: st.mic_gain,
+        noise_suppression: st.noise_suppression,
         codec_mode,
         default_voice_distance,
     }
@@ -437,6 +449,14 @@ impl Hooks for HznVoiceNativeMod {
         let _ = r.register_setting(
             SettingSpec::toggle("nametag_icons", "hzn_voice.setting.nametag_icons", true)
                 .tooltip("hzn_voice.setting.nametag_icons.tip"),
+        );
+        let _ = r.register_setting(
+            SettingSpec::toggle(
+                "noise_suppression",
+                "hzn_voice.setting.noise_suppression",
+                true,
+            )
+            .tooltip("hzn_voice.setting.noise_suppression.tip"),
         );
         let _ = r.register_setting(
             SettingSpec::choice(

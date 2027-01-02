@@ -134,9 +134,13 @@ mod linux_imp {
             };
             let frame_bytes = (FRAME_SAMPLES * usize::from(channels) * 4) as u32;
             let attr = PaBufferAttr {
-                maxlength: u32::MAX,
-                tlength: if record { u32::MAX } else { frame_bytes * 3 },
-                prebuf: u32::MAX,
+                maxlength: if record {
+                    frame_bytes * 6
+                } else {
+                    frame_bytes * 8
+                },
+                tlength: if record { u32::MAX } else { frame_bytes * 5 },
+                prebuf: if record { u32::MAX } else { frame_bytes * 2 },
                 minreq: if record { u32::MAX } else { frame_bytes },
                 fragsize: if record { frame_bytes } else { u32::MAX },
             };
@@ -304,7 +308,7 @@ mod linux_imp {
                     channels as c_uint,
                     SAMPLE_RATE,
                     1,
-                    60_000,
+                    80_000,
                 )
             };
             if rc < 0 {

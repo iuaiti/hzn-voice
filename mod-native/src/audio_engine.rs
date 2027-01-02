@@ -14,12 +14,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const VAD_HANGOVER_FRAMES: u8 = 13; // ~260 ms at 20 ms/frame
-const MAX_JITTER_BUFFER_FRAMES: usize = 8;
-const TARGET_PLAYOUT_DELAY_FRAMES: usize = 2;
+const MAX_JITTER_BUFFER_FRAMES: usize = 12;
+const TARGET_PLAYOUT_DELAY_FRAMES: usize = 3;
+const LOOPBACK_TARGET_FRAMES: usize = 3;
+const LOOPBACK_MAX_FRAMES: usize = 8;
 const MAX_PLC_FRAMES: u8 = 5;
+const FADE_SAMPLES: usize = 128; // ~2.7 ms click-free edge fade
 const CHANNEL_IDLE_EVICT: Duration = Duration::from_secs(3);
 const TALKING_HOLD: Duration = Duration::from_millis(450);
 const PLAYBACK_SLEEP_MS: Duration = Duration::from_millis(20);
+const OPUS_BITRATE_BPS: i32 = 48_000;
+const OPUS_COMPLEXITY: i32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationMode {
@@ -47,6 +52,7 @@ pub struct ControlSnapshot {
     pub mic_test: bool,
     pub vad_threshold_db: f32,
     pub mic_gain: f32,
+    pub noise_suppression: bool,
     pub codec_mode: SvcCodecMode,
     pub default_voice_distance: f32,
 }
@@ -63,6 +69,7 @@ impl Default for ControlSnapshot {
             mic_test: false,
             vad_threshold_db: -45.0,
             mic_gain: 1.0,
+            noise_suppression: true,
             codec_mode: SvcCodecMode::Voip,
             default_voice_distance: 48.0,
         }
@@ -127,6 +134,8 @@ struct JitterChannel {
     next_seq: Option<i64>,
     primed: bool,
     plc_streak: u8,
+    last_sample: f32,
+    needs_fade_in: bool,
     last_packet_at: Instant,
 }
 
@@ -142,6 +151,8 @@ impl JitterChannel {
             next_seq: None,
             primed: false,
             plc_streak: 0,
+            last_sample: 0.0,
+            needs_fade_in: true,
             last_packet_at: Instant::now(),
         })
     }
@@ -165,12 +176,28 @@ impl JitterChannel {
         }
     }
 
+    fn emit_fade_out(&mut self, out_mono: &mut [f32; FRAME_SAMPLES]) -> Option<(bool, SoundKind)> {
+        if self.last_sample.abs() <= 1e-5 {
+            self.last_sample = 0.0;
+            return None;
+        }
+        out_mono.fill(0.0);
+        let start = self.last_sample;
+        for (i, sample) in out_mono.iter_mut().take(FADE_SAMPLES).enumerate() {
+            let t = 1.0 - ((i + 1) as f32 / FADE_SAMPLES as f32);
+            *sample = start * t;
+        }
+        self.last_sample = 0.0;
+        Some((false, self.kind))
+    }
+
     fn pop_frame(&mut self, out_mono: &mut [f32; FRAME_SAMPLES]) -> Option<(bool, SoundKind)> {
         if !self.primed {
             if self.frames.len() < TARGET_PLAYOUT_DELAY_FRAMES {
                 return None;
             }
             self.primed = true;
+            self.needs_fade_in = true;
             if let Some(&first_seq) = self.frames.keys().next() {
                 self.next_seq = Some(first_seq);
             }
@@ -182,11 +209,21 @@ impl JitterChannel {
         if let Some(pkt) = self.frames.remove(&seq) {
             if pkt.is_empty() {
                 self.primed = false;
+                self.next_seq = None;
                 self.plc_streak = 0;
-                return None;
+                self.needs_fade_in = true;
+                if let Ok(fresh) = OpusDecoder::new(48_000, 1) {
+                    self.decoder = fresh;
+                }
+                return self.emit_fade_out(out_mono);
             }
             self.plc_streak = 0;
             if self.decoder.decode(&pkt, FRAME_SAMPLES, out_mono).is_ok() {
+                if self.needs_fade_in {
+                    apply_fade_in(out_mono);
+                    self.needs_fade_in = false;
+                }
+                self.last_sample = out_mono[FRAME_SAMPLES - 1];
                 return Some((true, self.kind));
             }
             return None;
@@ -194,14 +231,159 @@ impl JitterChannel {
 
         if self.frames.is_empty() && self.plc_streak >= MAX_PLC_FRAMES {
             self.primed = false;
-            return None;
+            self.next_seq = None;
+            self.plc_streak = 0;
+            self.needs_fade_in = true;
+            return self.emit_fade_out(out_mono);
         }
 
         self.plc_streak = self.plc_streak.saturating_add(1);
         if self.decoder.decode(&[], FRAME_SAMPLES, out_mono).is_ok() {
+            self.last_sample = out_mono[FRAME_SAMPLES - 1];
             return Some((false, self.kind));
         }
         None
+    }
+}
+
+/// C1-continuous soft limiter with unity linear passband in `[-0.85, 0.85]` and smooth
+/// asymptotic saturation into `(-1.0, 1.0)` — avoids hard clipping and step discontinuities.
+pub fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.85;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + HEADROOM * ((ax - KNEE) / HEADROOM).tanh())
+    }
+}
+
+fn apply_fade_in(buf: &mut [f32]) {
+    let n = buf.len().min(FADE_SAMPLES);
+    for (i, sample) in buf.iter_mut().take(n).enumerate() {
+        *sample *= (i + 1) as f32 / n as f32;
+    }
+}
+
+fn apply_fade_out(buf: &mut [f32]) {
+    let n = buf.len().min(FADE_SAMPLES);
+    let start = buf.len() - n;
+    for (i, sample) in buf[start..].iter_mut().enumerate() {
+        *sample *= 1.0 - ((i + 1) as f32 / n as f32);
+    }
+}
+
+/// 2nd-order Butterworth high-pass filter at 95 Hz (`48 kHz`) in `f64` Direct Form II Transposed.
+/// Eliminates DC offset, 50/60 Hz AC mains hum, and desk rumble while preserving vocal clarity.
+pub struct HighPass95Hz {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl Default for HighPass95Hz {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HighPass95Hz {
+    pub fn new() -> Self {
+        let k = (core::f64::consts::PI * 95.0 / 48_000.0).tan();
+        let sqrt2 = core::f64::consts::SQRT_2;
+        let k2 = k * k;
+        let norm = 1.0 / (1.0 + sqrt2 * k + k2);
+        Self {
+            b0: norm,
+            b1: -2.0 * norm,
+            b2: norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - sqrt2 * k + k2) * norm,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            let x = if s.is_finite() { f64::from(*s) } else { 0.0 };
+            let y = self.b0 * x + self.z1;
+            self.z1 = self.b1 * x - self.a1 * y + self.z2;
+            self.z2 = self.b2 * x - self.a2 * y;
+            *s = y as f32;
+        }
+    }
+}
+
+/// Gentle adaptive noise-floor downward expander (max -18 dB reduction on steady ambient hiss/hum,
+/// fast 3 ms attack on speech, smooth 80 ms release) without robotic spectral artifacts.
+pub struct AdaptiveNoiseSuppressor {
+    noise_floor_rms: f32,
+    gain: f32,
+    initialized: bool,
+}
+
+impl Default for AdaptiveNoiseSuppressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveNoiseSuppressor {
+    pub fn new() -> Self {
+        Self {
+            noise_floor_rms: 0.002,
+            gain: 1.0,
+            initialized: false,
+        }
+    }
+
+    pub fn process_frame(&mut self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
+        let rms = (sum_sq / samples.len() as f32).sqrt();
+
+        if !self.initialized {
+            self.noise_floor_rms = rms.clamp(1e-4, 0.04);
+            self.initialized = true;
+        } else if rms < self.noise_floor_rms {
+            // Track quieter floors quickly (~0.3 s).
+            self.noise_floor_rms = 0.85 * self.noise_floor_rms + 0.15 * rms.max(1e-4);
+        } else if rms < self.noise_floor_rms * 2.2 {
+            // Drift upward very slowly only during steady ambient background (~3 s).
+            self.noise_floor_rms = (0.985 * self.noise_floor_rms + 0.015 * rms).min(0.06);
+        }
+
+        let ratio = rms / self.noise_floor_rms.max(1e-4);
+        // Smooth ramp from 0.12 (-18.4 dB) at/below 1.3x floor to 1.0 (0 dB) at >= 3.0x floor.
+        let t = ((ratio - 1.3) / (3.0 - 1.3)).clamp(0.0, 1.0);
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+        let target_gain = 0.12 + 0.88 * smooth_t;
+
+        // Per-sample exponential smoothing (~3 ms attack, ~80 ms release at 48 kHz).
+        const ATTACK_COEFF: f32 = 0.0069;
+        const RELEASE_COEFF: f32 = 0.00026;
+        let coeff = if target_gain > self.gain {
+            ATTACK_COEFF
+        } else {
+            RELEASE_COEFF
+        };
+        let mut g = self.gain;
+        for s in samples.iter_mut() {
+            g += (target_gain - g) * coeff;
+            *s *= g;
+        }
+        self.gain = g;
     }
 }
 
@@ -243,6 +425,9 @@ struct SharedAudioState {
     spatial: SpatialSnapshot,
     channels: HashMap<u128, JitterChannel>,
     loopback_queue: VecDeque<[f32; FRAME_SAMPLES]>,
+    loopback_primed: bool,
+    loopback_prev_sample: f32,
+    loopback_needs_fade_in: bool,
     talking_until: HashMap<u128, Instant>,
     talking_whisper: HashMap<u128, bool>,
     transmitting: bool,
@@ -259,7 +444,10 @@ impl Default for SharedAudioState {
             control: ControlSnapshot::default(),
             spatial: SpatialSnapshot::default(),
             channels: HashMap::new(),
-            loopback_queue: VecDeque::with_capacity(8),
+            loopback_queue: VecDeque::with_capacity(LOOPBACK_MAX_FRAMES),
+            loopback_primed: false,
+            loopback_prev_sample: 0.0,
+            loopback_needs_fade_in: true,
             talking_until: HashMap::new(),
             talking_whisper: HashMap::new(),
             transmitting: false,
@@ -348,6 +536,9 @@ impl AudioEngine {
         if let Ok(mut st) = self.shared.lock() {
             st.channels.clear();
             st.loopback_queue.clear();
+            st.loopback_primed = false;
+            st.loopback_prev_sample = 0.0;
+            st.loopback_needs_fade_in = true;
             st.talking_until.clear();
             st.talking_whisper.clear();
             st.transmitting = false;
@@ -411,6 +602,9 @@ impl AudioEngine {
             st.talking_until.clear();
             st.talking_whisper.clear();
             st.loopback_queue.clear();
+            st.loopback_primed = false;
+            st.loopback_prev_sample = 0.0;
+            st.loopback_needs_fade_in = true;
         }
     }
 
@@ -478,8 +672,8 @@ fn run_capture_loop(
     let mut active_mode = SvcCodecMode::Voip;
     let mut encoder = match OpusEncoder::new(48_000, 1, codec_to_app(active_mode)) {
         Ok(mut e) => {
-            e.bitrate_bps = 32_000;
-            e.complexity = 6;
+            e.bitrate_bps = OPUS_BITRATE_BPS;
+            e.complexity = OPUS_COMPLEXITY;
             e
         }
         Err(err) => {
@@ -491,6 +685,8 @@ fn run_capture_loop(
     };
     let mut loopback_decoder = OpusDecoder::new(48_000, 1).ok();
 
+    let mut hpf = HighPass95Hz::new();
+    let mut denoiser = AdaptiveNoiseSuppressor::new();
     let mut stream_opt = None;
     let mut raw = [0.0f32; FRAME_SAMPLES];
     let mut processed = [0.0f32; FRAME_SAMPLES];
@@ -498,6 +694,7 @@ fn run_capture_loop(
     let mut loopback_pcm = [0.0f32; FRAME_SAMPLES];
     let mut vad_hangover = 0u8;
     let mut was_transmitting = false;
+    let mut was_loopback = false;
 
     while !stop.load(Ordering::Acquire) {
         if stream_opt.is_none() {
@@ -548,24 +745,41 @@ fn run_capture_loop(
         if ctrl.codec_mode != active_mode
             && let Ok(mut e) = OpusEncoder::new(48_000, 1, codec_to_app(ctrl.codec_mode))
         {
-            e.bitrate_bps = 32_000;
-            e.complexity = 6;
+            e.bitrate_bps = OPUS_BITRATE_BPS;
+            e.complexity = OPUS_COMPLEXITY;
             encoder = e;
             active_mode = ctrl.codec_mode;
         }
 
+        // 1. Remove DC offset and 50/60 Hz mains hum, then apply smooth gain + optional denoiser.
+        processed.copy_from_slice(&raw);
+        hpf.process_in_place(&mut processed);
         let gain = ctrl.mic_gain.clamp(0.0, 4.0);
-        for (dst, &src) in processed.iter_mut().zip(raw.iter()) {
-            *dst = (src * gain).clamp(-1.0, 1.0);
+        for s in &mut processed {
+            *s = soft_limit(*s * gain);
+        }
+        if ctrl.noise_suppression {
+            denoiser.process_frame(&mut processed);
         }
 
-        let db = if ctrl.muted || ctrl.disabled {
+        let db = if ctrl.disabled || (ctrl.muted && !ctrl.mic_test) {
             -96.0
         } else {
             compute_rms_dbfs(&processed)
         };
 
-        let gating_open = if ctrl.disabled || ctrl.muted || ctrl.deafened {
+        // Mic Test stays local (never broadcasts to server) and still works while muted.
+        let should_loopback = ctrl.mic_test && !ctrl.disabled && !ctrl.deafened;
+        if !should_loopback && was_loopback {
+            loopback_decoder = OpusDecoder::new(48_000, 1).ok();
+            if let Ok(mut st) = shared.lock() {
+                st.loopback_queue.clear();
+                st.loopback_primed = false;
+                st.loopback_needs_fade_in = true;
+            }
+        }
+
+        let gating_open = if ctrl.disabled || ctrl.muted || ctrl.deafened || should_loopback {
             vad_hangover = 0;
             false
         } else if ctrl.activation_mode == ActivationMode::Ptt {
@@ -576,9 +790,20 @@ fn run_capture_loop(
         };
 
         let should_send_server = gating_open;
-        let should_loopback = ctrl.mic_test && !ctrl.disabled && !ctrl.muted && !ctrl.deafened;
+        let encode_active = should_send_server || should_loopback;
+        let was_active = was_transmitting || was_loopback;
 
-        if (should_send_server || should_loopback)
+        if encode_active && !was_active {
+            // Reset stale SILK/CELT history after silence and fade in smoothly to avoid clicks.
+            if let Ok(mut e) = OpusEncoder::new(48_000, 1, codec_to_app(active_mode)) {
+                e.bitrate_bps = OPUS_BITRATE_BPS;
+                e.complexity = OPUS_COMPLEXITY;
+                encoder = e;
+            }
+            apply_fade_in(&mut processed);
+        }
+
+        if encode_active
             && let Ok(n) = encoder.encode(&processed, FRAME_SAMPLES, &mut opus_out)
         {
             let pkt = &opus_out[..n];
@@ -590,17 +815,24 @@ fn run_capture_loop(
                 && dec.decode(pkt, FRAME_SAMPLES, &mut loopback_pcm).is_ok()
                 && let Ok(mut st) = shared.lock()
             {
-                if st.loopback_queue.len() >= 8 {
+                if st.loopback_queue.len() >= LOOPBACK_MAX_FRAMES {
                     st.loopback_queue.pop_front();
                 }
                 st.loopback_queue.push_back(loopback_pcm);
             }
         }
-
         if !should_send_server && was_transmitting {
+            if !should_loopback {
+                // Fade-out tail frame before stop packet so receivers don't hear a hard cut.
+                apply_fade_out(&mut processed);
+                if let Ok(n) = encoder.encode(&processed, FRAME_SAMPLES, &mut opus_out) {
+                    on_mic_packet(&opus_out[..n], ctrl.whispering);
+                }
+            }
             on_stop_talking();
         }
         was_transmitting = should_send_server;
+        was_loopback = should_loopback;
 
         if let Ok(mut st) = shared.lock() {
             st.transmitting = should_send_server;
@@ -702,23 +934,47 @@ fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>
                     st.talking_until.insert(uuid, now + TALKING_HOLD);
                     st.talking_whisper.insert(uuid, is_whisper);
                 }
-                if let Some(loop_pcm) = st.loopback_queue.pop_front() {
-                    for (i, &s) in loop_pcm.iter().enumerate() {
-                        let val = s * FRAC_1_SQRT_2;
-                        stereo_out[i * 2] += val;
-                        stereo_out[i * 2 + 1] += val;
+                if !st.loopback_primed && st.loopback_queue.len() >= LOOPBACK_TARGET_FRAMES {
+                    st.loopback_primed = true;
+                    st.loopback_needs_fade_in = true;
+                }
+                if st.loopback_primed {
+                    if let Some(mut loop_pcm) = st.loopback_queue.pop_front() {
+                        if st.loopback_needs_fade_in {
+                            apply_fade_in(&mut loop_pcm);
+                            st.loopback_needs_fade_in = false;
+                        }
+                        st.loopback_prev_sample = loop_pcm[FRAME_SAMPLES - 1];
+                        for (i, &s) in loop_pcm.iter().enumerate() {
+                            let val = s * FRAC_1_SQRT_2;
+                            stereo_out[i * 2] += val;
+                            stereo_out[i * 2 + 1] += val;
+                        }
+                    } else {
+                        // Smoothly ramp out the previous edge before re-priming to prevent clicks.
+                        let start = st.loopback_prev_sample * FRAC_1_SQRT_2;
+                        if start.abs() > 1e-5 {
+                            for i in 0..FADE_SAMPLES {
+                                let val = start * (1.0 - ((i + 1) as f32 / FADE_SAMPLES as f32));
+                                stereo_out[i * 2] += val;
+                                stereo_out[i * 2 + 1] += val;
+                            }
+                        }
+                        st.loopback_prev_sample = 0.0;
+                        st.loopback_primed = false;
+                        st.loopback_needs_fade_in = true;
                     }
                 }
             } else {
                 st.loopback_queue.clear();
+                st.loopback_primed = false;
+                st.loopback_prev_sample = 0.0;
+                st.loopback_needs_fade_in = true;
                 st.channels.clear();
             }
 
             for s in &mut stereo_out {
-                if *s > 0.9 || *s < -0.9 {
-                    *s = s.tanh();
-                }
-                *s = s.clamp(-1.0, 1.0);
+                *s = soft_limit(*s);
             }
         }
 
@@ -786,8 +1042,101 @@ mod tests {
         let len = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
 
         jb.push(1, pkt[..len].to_vec(), SoundKind::Group);
+        assert!(jb.pop_frame(&mut mono).is_none()); // waiting for TARGET_PLAYOUT_DELAY_FRAMES (3)
+        jb.push(3, pkt[..len].to_vec(), SoundKind::Group);
         let res = jb.pop_frame(&mut mono);
         assert!(res.is_some());
         assert!(res.unwrap().0);
+    }
+
+    #[test]
+    fn soft_limit_is_continuous_monotonic_and_bounded() {
+        let mut prev = -2.0f32;
+        for step in -250..=250 {
+            let x = step as f32 * 0.01;
+            let y = soft_limit(x);
+            assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
+            assert!(y >= prev - 1e-6, "non-monotonic at x={x}: {y} < {prev}");
+            prev = y;
+        }
+        // Verify C1 continuity right across the 0.85 knee (old tanh had a -0.18 step jump at 0.9!)
+        let below = soft_limit(0.849);
+        let above = soft_limit(0.851);
+        assert!(
+            (above - below).abs() < 0.003,
+            "step discontinuity across knee: {below} -> {above}"
+        );
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn highpass_95hz_rejects_dc_and_50hz_hum_while_passing_voice() {
+        let mut hpf_dc = HighPass95Hz::new();
+        let mut dc = [0.5f32; FRAME_SAMPLES];
+        for _ in 0..8 {
+            dc.fill(0.5);
+            hpf_dc.process_in_place(&mut dc);
+        }
+        let dc_rms = (dc.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(dc_rms < 0.005, "DC offset should be rejected, got rms={dc_rms}");
+
+        let mut hpf_hum = HighPass95Hz::new();
+        let mut hum = [0.0f32; FRAME_SAMPLES];
+        let mut phase = 0usize;
+        for _ in 0..6 {
+            for s in &mut hum {
+                *s = (2.0 * core::f32::consts::PI * 50.0 * (phase as f32) / 48_000.0).sin();
+                phase += 1;
+            }
+            hpf_hum.process_in_place(&mut hum);
+        }
+        let hum_rms = (hum.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(hum_rms < 0.25, "50 Hz hum should be attenuated strongly, got rms={hum_rms}");
+
+        let mut hpf_voice = HighPass95Hz::new();
+        let mut voice = [0.0f32; FRAME_SAMPLES];
+        phase = 0;
+        for _ in 0..6 {
+            for s in &mut voice {
+                *s = (2.0 * core::f32::consts::PI * 440.0 * (phase as f32) / 48_000.0).sin();
+                phase += 1;
+            }
+            hpf_voice.process_in_place(&mut voice);
+        }
+        let voice_rms = (voice.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(voice_rms > 0.68, "440 Hz voice should pass cleanly, got rms={voice_rms}");
+    }
+
+    #[test]
+    fn adaptive_noise_suppressor_attenuates_steady_hiss_and_opens_for_speech() {
+        let mut ns = AdaptiveNoiseSuppressor::new();
+        let mut hiss = [0.0f32; FRAME_SAMPLES];
+        let mut last_hiss_rms = 1.0f32;
+        for f in 0..15 {
+            for (i, s) in hiss.iter_mut().enumerate() {
+                let idx = f * FRAME_SAMPLES + i;
+                *s = if idx.is_multiple_of(2) { 0.01 } else { -0.01 };
+            }
+            ns.process_frame(&mut hiss);
+            last_hiss_rms = (hiss.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        }
+        assert!(
+            last_hiss_rms < 0.003,
+            "steady low hiss should be attenuated, got rms={last_hiss_rms}"
+        );
+
+        let mut speech = [0.0f32; FRAME_SAMPLES];
+        for _ in 0..3 {
+            for (i, s) in speech.iter_mut().enumerate() {
+                *s = 0.25 * (2.0 * core::f32::consts::PI * 300.0 * (i as f32) / 48_000.0).sin();
+            }
+            ns.process_frame(&mut speech);
+        }
+        let speech_rms =
+            (speech.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        assert!(
+            speech_rms > 0.16,
+            "speech above noise floor should open to near unity, got rms={speech_rms}"
+        );
     }
 }
