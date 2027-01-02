@@ -5,7 +5,7 @@ use crate::svc_client::VoiceStatusSnapshot;
 use crate::svc_packets::GroupType;
 
 pub const MOD_ID: &str = "hzn_voice";
-pub const MOD_VERSION: &str = "0.2.7";
+pub const MOD_VERSION: &str = "0.2.8";
 pub const CONFIG_FILE_PATH: &str = "hzn_voice/config.toml";
 pub const DEFAULT_GROUP_NAME: &str = "Horizon";
 pub const MAX_GROUP_NAME_UTF16: usize = 24;
