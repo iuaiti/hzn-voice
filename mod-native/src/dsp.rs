@@ -385,7 +385,7 @@ mod linux_dsp_ffi {
         pub fn process_960(&mut self, samples: &mut [f32], apply_denoise: bool) -> f32 {
             let mut prob_sum = 0.0f32;
             let mut count = 0u32;
-            for chunk in samples.chunks_exact_mut(RNNOISE_FRAME_SIZE) {
+            for chunk in samples.as_chunks_mut::<RNNOISE_FRAME_SIZE>().0 {
                 for (dst, &src) in self.in_sub.iter_mut().zip(chunk.iter()) {
                     *dst = (if src.is_finite() { src } else { 0.0 }) * 32768.0;
                 }
@@ -551,10 +551,10 @@ impl MicrophoneDsp {
         let denoiser = if let Some(rn) = linux_dsp_ffi::RnnoiseFfi::try_open() {
             DenoiserBackend::Rnnoise(Box::new(rn))
         } else {
-            DenoiserBackend::Spectral(Box::new(SpectralDenoiser::new()))
+            DenoiserBackend::Spectral(Box::default())
         };
         #[cfg(not(target_os = "linux"))]
-        let denoiser = DenoiserBackend::Spectral(Box::new(SpectralDenoiser::new()));
+        let denoiser = DenoiserBackend::Spectral(Box::default());
 
         Self {
             denoiser,

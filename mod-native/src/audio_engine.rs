@@ -196,52 +196,6 @@ impl VolumeManager {
     }
 }
 
-/// 2nd-order Butterworth high-pass filter at 80 Hz (`48 kHz`) in `f64` Direct Form II Transposed.
-/// Optional (off by default); removes DC offset & 50/60 Hz AC mains hum when enabled.
-pub struct HighPass80Hz {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-    z1: f64,
-    z2: f64,
-}
-
-impl Default for HighPass80Hz {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HighPass80Hz {
-    pub fn new() -> Self {
-        let k = (core::f64::consts::PI * 80.0 / 48_000.0).tan();
-        let sqrt2 = core::f64::consts::SQRT_2;
-        let k2 = k * k;
-        let norm = 1.0 / (1.0 + sqrt2 * k + k2);
-        Self {
-            b0: norm,
-            b1: -2.0 * norm,
-            b2: norm,
-            a1: 2.0 * (k2 - 1.0) * norm,
-            a2: (1.0 - sqrt2 * k + k2) * norm,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    pub fn process_in_place(&mut self, samples: &mut [f32]) {
-        for s in samples.iter_mut() {
-            let x = if s.is_finite() { f64::from(*s) } else { 0.0 };
-            let y = self.b0 * x + self.z1;
-            self.z1 = self.b1 * x - self.a1 * y + self.z2;
-            self.z2 = self.b2 * x - self.a2 * y;
-            *s = y as f32;
-        }
-    }
-}
-
 /// Peak dBFS matching Simple Voice Chat's `AudioUtils.getHighestAudioLevel`.
 pub fn compute_peak_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
@@ -1407,30 +1361,5 @@ mod tests {
             );
         }
         assert!(out.len() >= 2, "expected FEC compensation + decoded frame, got {}", out.len());
-    }
-
-    #[test]
-    fn highpass_80hz_rejects_dc_and_50hz_hum_while_passing_voice() {
-        let mut hpf_dc = HighPass80Hz::new();
-        let mut dc = [0.5f32; FRAME_SAMPLES];
-        for _ in 0..8 {
-            dc.fill(0.5);
-            hpf_dc.process_in_place(&mut dc);
-        }
-        let dc_rms = (dc.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
-        assert!(dc_rms < 0.01, "DC offset should be rejected, got rms={dc_rms}");
-
-        let mut hpf_voice = HighPass80Hz::new();
-        let mut voice = [0.0f32; FRAME_SAMPLES];
-        let mut phase = 0usize;
-        for _ in 0..6 {
-            for s in &mut voice {
-                *s = (2.0 * core::f32::consts::PI * 440.0 * (phase as f32) / 48_000.0).sin();
-                phase += 1;
-            }
-            hpf_voice.process_in_place(&mut voice);
-        }
-        let voice_rms = (voice.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
-        assert!(voice_rms > 0.68, "440 Hz voice should pass cleanly, got rms={voice_rms}");
     }
 }
