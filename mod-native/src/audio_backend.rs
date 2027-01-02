@@ -13,11 +13,50 @@ pub trait AudioPlaybackStream: Send {
     fn write_frame(&mut self, stereo: &[f32; FRAME_SAMPLES * 2]) -> Result<(), String>;
 }
 
+/// Push-driven per-channel speaker engine (matching Simple Voice Chat's OpenAL
+/// `SoundManager` + `ALSpeakerBase`): each speaker owns a 32-buffer ring and
+/// pre-fills 5 silence frames (100 ms) on start so playback never races a 20 ms
+/// polling loop or stutters on PipeWire quantum boundaries.
+pub trait PushSpeakerEngine: Send {
+    fn play_frame(
+        &mut self,
+        channel_id: u128,
+        stereo: &[f32; FRAME_SAMPLES * 2],
+    ) -> Result<(), String>;
+    fn close_channel(&mut self, channel_id: u128);
+    fn cleanup_idle(&mut self);
+    fn clear_all(&mut self);
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_imp {
-    use super::{AudioCaptureStream, AudioPlaybackStream, FRAME_SAMPLES, SAMPLE_RATE};
+    use super::{
+        AudioCaptureStream, AudioPlaybackStream, FRAME_SAMPLES, PushSpeakerEngine, SAMPLE_RATE,
+    };
     use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    const AL_FALSE: c_int = 0;
+    const AL_TRUE: c_int = 1;
+    const AL_FORMAT_MONO16: c_int = 0x1101;
+    const AL_FORMAT_STEREO16: c_int = 0x1103;
+    const AL_SOURCE_RELATIVE: c_int = 0x0202;
+    const AL_LOOPING: c_int = 0x1007;
+    const AL_GAIN: c_int = 0x100A;
+    const AL_SOURCE_STATE: c_int = 0x1010;
+    const AL_INITIAL: c_int = 0x1011;
+    const AL_PLAYING: c_int = 0x1012;
+    const AL_STOPPED: c_int = 0x1014;
+    const AL_BUFFERS_QUEUED: c_int = 0x1015;
+    const AL_BUFFERS_PROCESSED: c_int = 0x1016;
+    const AL_SAMPLE_OFFSET: c_int = 0x1025;
+    const ALC_CAPTURE_SAMPLES: c_int = 0x0312;
+
+    const AL_RING_BUFFERS: usize = 32;
+    const AL_OUTPUT_BUFFER_SIZE: usize = 5; // 100 ms pre-fill, matching SVC outputBufferSize
+    const AL_SPEAKER_IDLE_TTL: Duration = Duration::from_secs(15);
 
     const PA_STREAM_PLAYBACK: c_int = 1;
     const PA_STREAM_RECORD: c_int = 2;
@@ -387,14 +426,481 @@ mod linux_imp {
         }
     }
 
+    type AlcOpenDeviceFn = unsafe extern "C" fn(devicename: *const c_char) -> *mut c_void;
+    type AlcCloseDeviceFn = unsafe extern "C" fn(device: *mut c_void) -> i8;
+    type AlcCreateContextFn =
+        unsafe extern "C" fn(device: *mut c_void, attrlist: *const c_int) -> *mut c_void;
+    type AlcDestroyContextFn = unsafe extern "C" fn(context: *mut c_void);
+    type AlcMakeContextCurrentFn = unsafe extern "C" fn(context: *mut c_void) -> i8;
+    type AlcCaptureOpenDeviceFn = unsafe extern "C" fn(
+        devicename: *const c_char,
+        frequency: c_uint,
+        format: c_int,
+        buffersize: c_int,
+    ) -> *mut c_void;
+    type AlcCaptureCloseDeviceFn = unsafe extern "C" fn(device: *mut c_void) -> i8;
+    type AlcCaptureStartFn = unsafe extern "C" fn(device: *mut c_void);
+    type AlcCaptureStopFn = unsafe extern "C" fn(device: *mut c_void);
+    type AlcCaptureSamplesFn =
+        unsafe extern "C" fn(device: *mut c_void, buffer: *mut c_void, samples: c_int);
+    type AlcGetIntegervFn = unsafe extern "C" fn(
+        device: *mut c_void,
+        param: c_int,
+        size: c_int,
+        values: *mut c_int,
+    );
+
+    type AlGenSourcesFn = unsafe extern "C" fn(n: c_int, sources: *mut u32);
+    type AlDeleteSourcesFn = unsafe extern "C" fn(n: c_int, sources: *const u32);
+    type AlGenBuffersFn = unsafe extern "C" fn(n: c_int, buffers: *mut u32);
+    type AlDeleteBuffersFn = unsafe extern "C" fn(n: c_int, buffers: *const u32);
+    type AlBufferDataFn = unsafe extern "C" fn(
+        buffer: u32,
+        format: c_int,
+        data: *const c_void,
+        size: c_int,
+        freq: c_int,
+    );
+    type AlSourceQueueBuffersFn =
+        unsafe extern "C" fn(source: u32, nb: c_int, buffers: *const u32);
+    type AlSourceUnqueueBuffersFn =
+        unsafe extern "C" fn(source: u32, nb: c_int, buffers: *mut u32);
+    type AlSourcePlayFn = unsafe extern "C" fn(source: u32);
+    type AlSourceStopFn = unsafe extern "C" fn(source: u32);
+    type AlGetSourceiFn = unsafe extern "C" fn(source: u32, param: c_int, value: *mut c_int);
+    type AlSourceiFn = unsafe extern "C" fn(source: u32, param: c_int, value: c_int);
+    type AlSourcefFn = unsafe extern "C" fn(source: u32, param: c_int, value: f32);
+
+    struct OpenAlCapture {
+        _lib: DynLib,
+        device: *mut c_void,
+        stereo: bool,
+        scratch: Vec<i16>,
+        get_integerv: AlcGetIntegervFn,
+        capture_samples: AlcCaptureSamplesFn,
+        capture_stop: AlcCaptureStopFn,
+        capture_close: AlcCaptureCloseDeviceFn,
+    }
+
+    unsafe impl Send for OpenAlCapture {}
+
+    impl OpenAlCapture {
+        fn open() -> Result<Self, String> {
+            let lib = DynLib::open(&[c"libopenal.so.1", c"libopenal.so"])?;
+            let capture_open: AlcCaptureOpenDeviceFn = lib.symbol(c"alcCaptureOpenDevice")?;
+            let capture_start: AlcCaptureStartFn = lib.symbol(c"alcCaptureStart")?;
+            let capture_stop: AlcCaptureStopFn = lib.symbol(c"alcCaptureStop")?;
+            let capture_samples: AlcCaptureSamplesFn = lib.symbol(c"alcCaptureSamples")?;
+            let capture_close: AlcCaptureCloseDeviceFn = lib.symbol(c"alcCaptureCloseDevice")?;
+            let get_integerv: AlcGetIntegervFn = lib.symbol(c"alcGetIntegerv")?;
+
+            // Capture in STEREO16 and downmix in Rust (matching SVC's ALMicrophone stereo
+            // workaround for OpenAL Soft 1.25.x Multi2Mono crackling), falling back to MONO16.
+            let ring_samples = SAMPLE_RATE as c_int;
+            let (device, stereo) = {
+                let d = unsafe {
+                    capture_open(core::ptr::null(), SAMPLE_RATE, AL_FORMAT_STEREO16, ring_samples)
+                };
+                if !d.is_null() {
+                    (d, true)
+                } else {
+                    let m = unsafe {
+                        capture_open(
+                            core::ptr::null(),
+                            SAMPLE_RATE,
+                            AL_FORMAT_MONO16,
+                            ring_samples,
+                        )
+                    };
+                    if m.is_null() {
+                        return Err("alcCaptureOpenDevice failed".to_owned());
+                    }
+                    (m, false)
+                }
+            };
+
+            unsafe {
+                capture_start(device);
+            }
+
+            let scratch = vec![0i16; if stereo { FRAME_SAMPLES * 2 } else { FRAME_SAMPLES }];
+            Ok(Self {
+                _lib: lib,
+                device,
+                stereo,
+                scratch,
+                get_integerv,
+                capture_samples,
+                capture_stop,
+                capture_close,
+            })
+        }
+    }
+
+    impl Drop for OpenAlCapture {
+        fn drop(&mut self) {
+            if !self.device.is_null() {
+                unsafe {
+                    (self.capture_stop)(self.device);
+                    let _ = (self.capture_close)(self.device);
+                }
+                self.device = core::ptr::null_mut();
+            }
+        }
+    }
+
+    impl AudioCaptureStream for OpenAlCapture {
+        fn read_frame(&mut self, out: &mut [f32; FRAME_SAMPLES]) -> Result<(), String> {
+            let mut waited_ms = 0u32;
+            loop {
+                let mut available: c_int = 0;
+                unsafe {
+                    (self.get_integerv)(self.device, ALC_CAPTURE_SAMPLES, 1, &mut available);
+                }
+                if available >= FRAME_SAMPLES as c_int {
+                    break;
+                }
+                if waited_ms >= 2000 {
+                    return Err("OpenAL capture timeout".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                waited_ms += 5;
+            }
+            unsafe {
+                (self.capture_samples)(
+                    self.device,
+                    self.scratch.as_mut_ptr().cast::<c_void>(),
+                    FRAME_SAMPLES as c_int,
+                );
+            }
+            if self.stereo {
+                for (i, dst) in out.iter_mut().enumerate() {
+                    let l = f32::from(self.scratch[i * 2]);
+                    let r = f32::from(self.scratch[i * 2 + 1]);
+                    *dst = (l + r) * (0.5 / 32768.0);
+                }
+            } else {
+                for (dst, &s) in out.iter_mut().zip(self.scratch.iter()) {
+                    *dst = f32::from(s) / 32768.0;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct OpenAlSpeaker {
+        source: u32,
+        buffers: [u32; AL_RING_BUFFERS],
+        buffer_index: usize,
+        last_used: Instant,
+    }
+
+    struct OpenAlSoundEngine {
+        _lib: DynLib,
+        device: *mut c_void,
+        context: *mut c_void,
+        set_ctx: AlcMakeContextCurrentFn,
+        destroy_ctx: AlcDestroyContextFn,
+        close_dev: AlcCloseDeviceFn,
+        gen_sources: AlGenSourcesFn,
+        delete_sources: AlDeleteSourcesFn,
+        gen_buffers: AlGenBuffersFn,
+        delete_buffers: AlDeleteBuffersFn,
+        buffer_data: AlBufferDataFn,
+        queue_buffers: AlSourceQueueBuffersFn,
+        unqueue_buffers: AlSourceUnqueueBuffersFn,
+        source_play: AlSourcePlayFn,
+        source_stop: AlSourceStopFn,
+        get_sourcei: AlGetSourceiFn,
+        sourcei: AlSourceiFn,
+        sourcef: AlSourcefFn,
+        speakers: HashMap<u128, OpenAlSpeaker>,
+        pcm_scratch: Box<[i16; FRAME_SAMPLES * 2]>,
+        silence_pcm: Box<[i16; FRAME_SAMPLES * 2]>,
+    }
+
+    unsafe impl Send for OpenAlSoundEngine {}
+
+    impl OpenAlSoundEngine {
+        fn open() -> Result<Self, String> {
+            let lib = DynLib::open(&[c"libopenal.so.1", c"libopenal.so"])?;
+            let open_dev: AlcOpenDeviceFn = lib.symbol(c"alcOpenDevice")?;
+            let close_dev: AlcCloseDeviceFn = lib.symbol(c"alcCloseDevice")?;
+            let create_ctx: AlcCreateContextFn = lib.symbol(c"alcCreateContext")?;
+            let destroy_ctx: AlcDestroyContextFn = lib.symbol(c"alcDestroyContext")?;
+            // Prefer ALC_EXT_thread_local_context so we never disturb any other thread's context.
+            let set_ctx: AlcMakeContextCurrentFn = lib
+                .symbol(c"alcSetThreadContext")
+                .or_else(|_| lib.symbol(c"alcMakeContextCurrent"))?;
+
+            let gen_sources: AlGenSourcesFn = lib.symbol(c"alGenSources")?;
+            let delete_sources: AlDeleteSourcesFn = lib.symbol(c"alDeleteSources")?;
+            let gen_buffers: AlGenBuffersFn = lib.symbol(c"alGenBuffers")?;
+            let delete_buffers: AlDeleteBuffersFn = lib.symbol(c"alDeleteBuffers")?;
+            let buffer_data: AlBufferDataFn = lib.symbol(c"alBufferData")?;
+            let queue_buffers: AlSourceQueueBuffersFn = lib.symbol(c"alSourceQueueBuffers")?;
+            let unqueue_buffers: AlSourceUnqueueBuffersFn =
+                lib.symbol(c"alSourceUnqueueBuffers")?;
+            let source_play: AlSourcePlayFn = lib.symbol(c"alSourcePlay")?;
+            let source_stop: AlSourceStopFn = lib.symbol(c"alSourceStop")?;
+            let get_sourcei: AlGetSourceiFn = lib.symbol(c"alGetSourcei")?;
+            let sourcei: AlSourceiFn = lib.symbol(c"alSourcei")?;
+            let sourcef: AlSourcefFn = lib.symbol(c"alSourcef")?;
+
+            let device = unsafe { open_dev(core::ptr::null()) };
+            if device.is_null() {
+                return Err("alcOpenDevice failed".to_owned());
+            }
+            let context = unsafe { create_ctx(device, core::ptr::null()) };
+            if context.is_null() {
+                unsafe {
+                    let _ = close_dev(device);
+                }
+                return Err("alcCreateContext failed".to_owned());
+            }
+
+            Ok(Self {
+                _lib: lib,
+                device,
+                context,
+                set_ctx,
+                destroy_ctx,
+                close_dev,
+                gen_sources,
+                delete_sources,
+                gen_buffers,
+                delete_buffers,
+                buffer_data,
+                queue_buffers,
+                unqueue_buffers,
+                source_play,
+                source_stop,
+                get_sourcei,
+                sourcei,
+                sourcef,
+                speakers: HashMap::new(),
+                pcm_scratch: Box::new([0i16; FRAME_SAMPLES * 2]),
+                silence_pcm: Box::new([0i16; FRAME_SAMPLES * 2]),
+            })
+        }
+
+        fn bind_context(&self) {
+            unsafe {
+                let _ = (self.set_ctx)(self.context);
+            }
+        }
+
+        fn create_speaker(&self) -> Result<OpenAlSpeaker, String> {
+            let mut source: u32 = 0;
+            let mut buffers = [0u32; AL_RING_BUFFERS];
+            unsafe {
+                (self.gen_sources)(1, &mut source);
+                if source == 0 {
+                    return Err("alGenSources failed".to_owned());
+                }
+                (self.sourcei)(source, AL_LOOPING, AL_FALSE);
+                (self.sourcei)(source, AL_SOURCE_RELATIVE, AL_TRUE);
+                (self.sourcef)(source, AL_GAIN, 1.0);
+                (self.gen_buffers)(AL_RING_BUFFERS as c_int, buffers.as_mut_ptr());
+            }
+            Ok(OpenAlSpeaker {
+                source,
+                buffers,
+                buffer_index: 0,
+                last_used: Instant::now(),
+            })
+        }
+
+        fn destroy_speaker(&self, sp: OpenAlSpeaker) {
+            unsafe {
+                let mut state: c_int = 0;
+                (self.get_sourcei)(sp.source, AL_SOURCE_STATE, &mut state);
+                if state == AL_PLAYING {
+                    (self.source_stop)(sp.source);
+                }
+                (self.delete_sources)(1, &sp.source);
+                (self.delete_buffers)(AL_RING_BUFFERS as c_int, sp.buffers.as_ptr());
+            }
+        }
+
+        fn remove_processed(&self, source: u32) {
+            let mut processed: c_int = 0;
+            unsafe {
+                (self.get_sourcei)(source, AL_BUFFERS_PROCESSED, &mut processed);
+            }
+            if processed > 0 {
+                let mut unqueued = [0u32; AL_RING_BUFFERS];
+                let mut remaining = processed as usize;
+                while remaining > 0 {
+                    let batch = remaining.min(AL_RING_BUFFERS);
+                    unsafe {
+                        (self.unqueue_buffers)(source, batch as c_int, unqueued.as_mut_ptr());
+                    }
+                    remaining -= batch;
+                }
+            }
+        }
+
+        fn queue_pcm(&self, sp: &mut OpenAlSpeaker, pcm: &[i16; FRAME_SAMPLES * 2]) {
+            let buf_id = sp.buffers[sp.buffer_index];
+            let byte_len = (pcm.len() * core::mem::size_of::<i16>()) as c_int;
+            unsafe {
+                (self.buffer_data)(
+                    buf_id,
+                    AL_FORMAT_STEREO16,
+                    pcm.as_ptr().cast::<c_void>(),
+                    byte_len,
+                    SAMPLE_RATE as c_int,
+                );
+                (self.queue_buffers)(sp.source, 1, &buf_id);
+            }
+            sp.buffer_index = (sp.buffer_index + 1) % AL_RING_BUFFERS;
+        }
+    }
+
+    impl Drop for OpenAlSoundEngine {
+        fn drop(&mut self) {
+            self.bind_context();
+            let speakers: Vec<OpenAlSpeaker> = self.speakers.drain().map(|(_, s)| s).collect();
+            for sp in speakers {
+                self.destroy_speaker(sp);
+            }
+            unsafe {
+                let _ = (self.set_ctx)(core::ptr::null_mut());
+                if !self.context.is_null() {
+                    (self.destroy_ctx)(self.context);
+                    self.context = core::ptr::null_mut();
+                }
+                if !self.device.is_null() {
+                    let _ = (self.close_dev)(self.device);
+                    self.device = core::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    impl PushSpeakerEngine for OpenAlSoundEngine {
+        fn play_frame(
+            &mut self,
+            channel_id: u128,
+            stereo: &[f32; FRAME_SAMPLES * 2],
+        ) -> Result<(), String> {
+            self.bind_context();
+
+            if !self.speakers.contains_key(&channel_id) {
+                let sp = self.create_speaker()?;
+                self.speakers.insert(channel_id, sp);
+            }
+
+            for (dst, &s) in self.pcm_scratch.iter_mut().zip(stereo.iter()) {
+                let clamped = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                *dst = (clamped * 32767.0).round() as i16;
+            }
+
+            let source = self.speakers[&channel_id].source;
+            self.remove_processed(source);
+
+            let mut state: c_int = 0;
+            let mut queued: c_int = 0;
+            unsafe {
+                (self.get_sourcei)(source, AL_SOURCE_STATE, &mut state);
+                (self.get_sourcei)(source, AL_BUFFERS_QUEUED, &mut queued);
+            }
+            let stopped = state == AL_INITIAL || state == AL_STOPPED || queued <= 0;
+
+            if !stopped && queued as usize >= AL_RING_BUFFERS {
+                let mut sample_offset: c_int = 0;
+                unsafe {
+                    (self.get_sourcei)(source, AL_SAMPLE_OFFSET, &mut sample_offset);
+                }
+                let skip_offset =
+                    ((queued as usize).saturating_sub(AL_OUTPUT_BUFFER_SIZE) * FRAME_SAMPLES)
+                        as c_int;
+                if sample_offset < skip_offset {
+                    unsafe {
+                        (self.sourcei)(source, AL_SAMPLE_OFFSET, skip_offset);
+                    }
+                }
+                self.remove_processed(source);
+            }
+
+            let mut sp = self.speakers.remove(&channel_id).unwrap();
+            sp.last_used = Instant::now();
+            if stopped {
+                for _ in 0..AL_OUTPUT_BUFFER_SIZE {
+                    self.queue_pcm(&mut sp, &self.silence_pcm);
+                }
+            }
+            self.queue_pcm(&mut sp, &self.pcm_scratch);
+            if stopped {
+                unsafe {
+                    (self.source_play)(sp.source);
+                }
+            }
+            self.speakers.insert(channel_id, sp);
+            Ok(())
+        }
+
+        fn close_channel(&mut self, channel_id: u128) {
+            if let Some(sp) = self.speakers.remove(&channel_id) {
+                self.bind_context();
+                self.destroy_speaker(sp);
+            }
+        }
+
+        fn cleanup_idle(&mut self) {
+            let now = Instant::now();
+            let mut to_remove = Vec::new();
+            self.bind_context();
+            for (&id, sp) in &self.speakers {
+                if now.duration_since(sp.last_used) >= AL_SPEAKER_IDLE_TTL {
+                    let mut state: c_int = 0;
+                    unsafe {
+                        (self.get_sourcei)(sp.source, AL_SOURCE_STATE, &mut state);
+                    }
+                    if state != AL_PLAYING {
+                        to_remove.push(id);
+                    }
+                }
+            }
+            for id in to_remove {
+                if let Some(sp) = self.speakers.remove(&id) {
+                    self.destroy_speaker(sp);
+                }
+            }
+        }
+
+        fn clear_all(&mut self) {
+            if self.speakers.is_empty() {
+                return;
+            }
+            self.bind_context();
+            let all: Vec<OpenAlSpeaker> = self.speakers.drain().map(|(_, s)| s).collect();
+            for sp in all {
+                self.destroy_speaker(sp);
+            }
+        }
+    }
+
     pub fn open_capture() -> Result<(Box<dyn AudioCaptureStream>, &'static str), String> {
-        match PulseStream::open(true) {
-            Ok(s) => Ok((Box::new(s), "PulseAudio")),
-            Err(pa_err) => match AlsaStream::open(true) {
-                Ok(s) => Ok((Box::new(s), "ALSA")),
-                Err(alsa_err) => Err(format!("{pa_err}; {alsa_err}")),
+        match OpenAlCapture::open() {
+            Ok(s) => Ok((Box::new(s), "OpenAL")),
+            Err(al_err) => match PulseStream::open(true) {
+                Ok(s) => Ok((Box::new(s), "PulseAudio")),
+                Err(pa_err) => match AlsaStream::open(true) {
+                    Ok(s) => Ok((Box::new(s), "ALSA")),
+                    Err(alsa_err) => Err(format!("{al_err}; {pa_err}; {alsa_err}")),
+                },
             },
         }
+    }
+
+    pub fn open_push_speaker() -> Result<(Box<dyn PushSpeakerEngine>, &'static str), String> {
+        OpenAlSoundEngine::open().map(|e| (Box::new(e) as Box<dyn PushSpeakerEngine>, "OpenAL"))
     }
 
     pub fn open_playback() -> Result<(Box<dyn AudioPlaybackStream>, &'static str), String> {
@@ -835,6 +1341,17 @@ pub fn open_capture_stream() -> Result<(Box<dyn AudioCaptureStream>, &'static st
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Err("Native audio backend not implemented for this OS".to_owned())
+    }
+}
+
+pub fn open_push_speaker_engine() -> Result<(Box<dyn PushSpeakerEngine>, &'static str), String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_imp::open_push_speaker()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("OpenAL push playback not used on this OS".to_owned())
     }
 }
 

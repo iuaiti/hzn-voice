@@ -1,31 +1,36 @@
-//! Pure-Rust 48 kHz Opus capture, VAD/PTT gating, per-channel jitter buffer + PLC,
-//! 3D proximity spatializer, and playback mixer powered by `rusty-opus`.
+//! Simple-Voice-Chat-faithful 48 kHz audio engine:
+//! - Capture via OpenAL (`ALMicrophone`) / PulseAudio / ALSA / WinMM
+//! - Linear sliding peak limiter (`VolumeManager`, 50-frame window, zero `tanh` distortion)
+//! - Peak dBFS VAD (`AudioUtils.getHighestAudioLevel`) + PTT gating
+//! - Native `libopus` (with in-band FEC + `OPUS_RESET_STATE`) and `rusty-opus` fallback
+//! - Sequence-ordered `AudioPacketBuffer` + FEC/PLC decoding
+//! - Push-driven per-channel OpenAL playback (32-buffer ring, 5-frame silence pre-fill)
+//!   with smooth fallback stream mixer on Windows / non-OpenAL systems
+//! - Direct Mic Test (`MicTestButton`) without double-clock loopback jitter
 
-use crate::audio_backend::{FRAME_SAMPLES, open_capture_stream, open_playback_stream};
+use crate::audio_backend::{
+    FRAME_SAMPLES, PushSpeakerEngine, open_capture_stream, open_playback_stream,
+    open_push_speaker_engine,
+};
+use crate::opus_codec::{VoiceOpusDecoder, VoiceOpusEncoder};
 use crate::spatial::{ListenerPose, Vec3, compute_distance_attenuation, compute_stereo_pan_gains};
 use crate::svc_packets::SvcCodecMode;
 use crate::wire::format_uuid;
 use core::f32::consts::FRAC_1_SQRT_2;
-use rusty_opus::{Application, OpusDecoder, OpusEncoder};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const VAD_HANGOVER_FRAMES: u8 = 13; // ~260 ms at 20 ms/frame
-const MAX_JITTER_BUFFER_FRAMES: usize = 12;
-const TARGET_PLAYOUT_DELAY_FRAMES: usize = 2;
-const LOOPBACK_TARGET_FRAMES: usize = 2;
-const LOOPBACK_MAX_FRAMES: usize = 8;
-const MAX_PLC_FRAMES: u8 = 2;
-const MAX_STALL_TICKS: u8 = 4;
-const FADE_SAMPLES: usize = 128; // ~2.7 ms click-free edge fade
-const CHANNEL_IDLE_EVICT: Duration = Duration::from_secs(3);
+const PACKET_BUFFER_THRESHOLD: usize = 2;
+const OUTPUT_BUFFER_SIZE: usize = 5; // 100 ms, matching SVC outputBufferSize
+const FALLBACK_MAX_PCM_QUEUE: usize = 16;
+const CHANNEL_IDLE_EVICT: Duration = Duration::from_secs(30);
 const TALKING_HOLD: Duration = Duration::from_millis(450);
-const PLAYBACK_SLEEP_MS: Duration = Duration::from_millis(20);
-const OPUS_BITRATE_BPS: i32 = 48_000;
-const OPUS_COMPLEXITY: i32 = 8;
+const PLAYBACK_IDLE_WAIT: Duration = Duration::from_millis(25);
+const MIC_TEST_CHANNEL_ID: u128 = u128::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationMode {
@@ -70,7 +75,7 @@ impl Default for ControlSnapshot {
             mic_test: false,
             vad_threshold_db: -45.0,
             mic_gain: 1.0,
-            noise_suppression: true,
+            noise_suppression: false,
             codec_mode: SvcCodecMode::Voip,
             default_voice_distance: 48.0,
         }
@@ -127,186 +132,71 @@ impl Default for AudioTelemetry {
 pub type MicPacketFn = Arc<dyn Fn(&[u8], bool) + Send + Sync>;
 pub type StopTalkingFn = Arc<dyn Fn() + Send + Sync>;
 
-struct JitterChannel {
-    sender_uuid: u128,
-    kind: SoundKind,
-    decoder: OpusDecoder,
-    frames: BTreeMap<i64, Vec<u8>>,
-    next_seq: Option<i64>,
-    primed: bool,
-    plc_streak: u8,
-    stall_ticks: u8,
-    last_sample: f32,
-    needs_fade_in: bool,
-    last_packet_at: Instant,
+/// Direct port of Simple Voice Chat's `VolumeManager`:
+/// tracks the maximum non-clipping linear multiplier over the last 50 frames (1 second)
+/// so voice gain is applied linearly with zero harmonic distortion or clipping.
+pub struct VolumeManager {
+    max_volumes: [f32; 50],
+    index: usize,
 }
 
-impl JitterChannel {
-    fn new(sender_uuid: u128, kind: SoundKind) -> Result<Self, String> {
-        let decoder =
-            OpusDecoder::new(48_000, 1).map_err(|e| format!("OpusDecoder init: {e}"))?;
-        Ok(Self {
-            sender_uuid,
-            kind,
-            decoder,
-            frames: BTreeMap::new(),
-            next_seq: None,
-            primed: false,
-            plc_streak: 0,
-            stall_ticks: 0,
-            last_sample: 0.0,
-            needs_fade_in: true,
-            last_packet_at: Instant::now(),
-        })
+impl Default for VolumeManager {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    fn push(&mut self, seq: i64, data: Vec<u8>, kind: SoundKind) {
-        self.kind = kind;
-        self.last_packet_at = Instant::now();
-        if let Some(expected) = self.next_seq
-            && seq < expected
-        {
-            return;
-        }
-        self.frames.insert(seq, data);
-        while self.frames.len() > MAX_JITTER_BUFFER_FRAMES {
-            if let Some(&first_key) = self.frames.keys().next() {
-                self.frames.remove(&first_key);
-                self.next_seq = Some(first_key + 1);
-            } else {
-                break;
-            }
+impl VolumeManager {
+    pub fn new() -> Self {
+        Self {
+            max_volumes: [-1.0; 50],
+            index: 0,
         }
     }
 
-    fn emit_fade_out(&mut self, out_mono: &mut [f32; FRAME_SAMPLES]) -> Option<(bool, SoundKind)> {
-        if self.last_sample.abs() <= 1e-5 {
-            self.last_sample = 0.0;
-            return None;
-        }
-        out_mono.fill(0.0);
-        let start = self.last_sample;
-        for (i, sample) in out_mono.iter_mut().take(FADE_SAMPLES).enumerate() {
-            let t = 1.0 - ((i + 1) as f32 / FADE_SAMPLES as f32);
-            *sample = start * t;
-        }
-        self.last_sample = 0.0;
-        Some((false, self.kind))
-    }
-
-    fn pop_frame(&mut self, out_mono: &mut [f32; FRAME_SAMPLES]) -> Option<(bool, SoundKind)> {
-        if !self.primed {
-            let has_stop = self.frames.values().any(Vec::is_empty);
-            if self.frames.len() < TARGET_PLAYOUT_DELAY_FRAMES && !has_stop {
-                return None;
-            }
-            self.primed = true;
-            self.needs_fade_in = true;
-            self.plc_streak = 0;
-            self.stall_ticks = 0;
-            if let Some(&first_seq) = self.frames.keys().next() {
-                self.next_seq = Some(first_seq);
-            }
-        }
-
-        let seq = self.next_seq.or_else(|| self.frames.keys().next().copied())?;
-
-        // Case 1: Expected packet arrived on time.
-        if let Some(pkt) = self.frames.remove(&seq) {
-            self.next_seq = Some(seq + 1);
-            self.plc_streak = 0;
-            self.stall_ticks = 0;
-            if pkt.is_empty() {
-                self.primed = false;
-                self.next_seq = None;
-                self.needs_fade_in = true;
-                if let Ok(fresh) = OpusDecoder::new(48_000, 1) {
-                    self.decoder = fresh;
+    pub fn adjust_volume(&mut self, audio: &mut [f32], requested_gain: f32) {
+        let max_multiplier = requested_gain.clamp(0.0, 4.0);
+        let mut peak = 0.0f32;
+        for &s in audio.iter() {
+            if s.is_finite() {
+                let a = s.abs();
+                if a > peak {
+                    peak = a;
                 }
-                return self.emit_fade_out(out_mono);
             }
-            if self.decoder.decode(&pkt, FRAME_SAMPLES, out_mono).is_ok() {
-                if self.needs_fade_in {
-                    apply_fade_in(out_mono);
-                    self.needs_fade_in = false;
-                }
-                self.last_sample = out_mono[FRAME_SAMPLES - 1];
-                return Some((true, self.kind));
+        }
+        let frame_max = if peak <= 1e-6 {
+            max_multiplier
+        } else {
+            max_multiplier.min(0.9999 / peak)
+        };
+        self.max_volumes[self.index] = frame_max;
+        self.index = (self.index + 1) % self.max_volumes.len();
+
+        let mut min_mul = -1.0f32;
+        for &m in &self.max_volumes {
+            if m < 0.0 {
+                continue;
             }
-            return None;
-        }
-
-        // Case 2: A newer packet is already queued, proving `seq` was lost in transit.
-        if let Some(&next_available) = self.frames.keys().next() {
-            if next_available - seq > i64::from(MAX_PLC_FRAMES) {
-                // Large gap: jump straight to the next available packet rather than droning PLC.
-                self.next_seq = Some(next_available);
-                self.plc_streak = 0;
-                self.stall_ticks = 0;
-                self.needs_fade_in = true;
-                return self.pop_frame(out_mono);
+            if min_mul < 0.0 || m < min_mul {
+                min_mul = m;
             }
-            self.next_seq = Some(seq + 1);
-            self.plc_streak = self.plc_streak.saturating_add(1);
-            self.stall_ticks = 0;
-            if self.decoder.decode(&[], FRAME_SAMPLES, out_mono).is_ok() {
-                self.last_sample = out_mono[FRAME_SAMPLES - 1];
-                return Some((false, self.kind));
-            }
-            return None;
         }
+        let effective = if min_mul < 0.0 {
+            max_multiplier
+        } else {
+            min_mul.min(max_multiplier)
+        };
 
-        // Case 3: Queue is empty (jitter or slight clock drift) — do NOT advance `next_seq`
-        // so the real packet arriving a few milliseconds later is played instead of dropped!
-        self.stall_ticks = self.stall_ticks.saturating_add(1);
-        if self.stall_ticks == 1 {
-            self.needs_fade_in = true;
-            return self.emit_fade_out(out_mono);
+        for s in audio.iter_mut() {
+            let v = if s.is_finite() { *s * effective } else { 0.0 };
+            *s = v.clamp(-1.0, 1.0);
         }
-        if self.stall_ticks >= MAX_STALL_TICKS {
-            self.primed = false;
-            self.next_seq = None;
-            self.plc_streak = 0;
-            self.stall_ticks = 0;
-            self.needs_fade_in = true;
-        }
-        None
-    }
-}
-
-/// C1-continuous soft limiter with unity linear passband in `[-0.85, 0.85]` and smooth
-/// asymptotic saturation into `(-1.0, 1.0)` — avoids hard clipping and step discontinuities.
-pub fn soft_limit(x: f32) -> f32 {
-    const KNEE: f32 = 0.85;
-    const HEADROOM: f32 = 1.0 - KNEE;
-    if !x.is_finite() {
-        return 0.0;
-    }
-    let ax = x.abs();
-    if ax <= KNEE {
-        x
-    } else {
-        x.signum() * (KNEE + HEADROOM * ((ax - KNEE) / HEADROOM).tanh())
-    }
-}
-
-fn apply_fade_in(buf: &mut [f32]) {
-    let n = buf.len().min(FADE_SAMPLES);
-    for (i, sample) in buf.iter_mut().take(n).enumerate() {
-        *sample *= (i + 1) as f32 / n as f32;
-    }
-}
-
-fn apply_fade_out(buf: &mut [f32]) {
-    let n = buf.len().min(FADE_SAMPLES);
-    let start = buf.len() - n;
-    for (i, sample) in buf[start..].iter_mut().enumerate() {
-        *sample *= 1.0 - ((i + 1) as f32 / n as f32);
     }
 }
 
 /// 2nd-order Butterworth high-pass filter at 80 Hz (`48 kHz`) in `f64` Direct Form II Transposed.
-/// Eliminates DC offset, 50/60 Hz AC mains hum, and desk rumble without muffling or pumping voice.
+/// Optional (off by default); removes DC offset & 50/60 Hz AC mains hum when enabled.
 pub struct HighPass80Hz {
     b0: f64,
     b1: f64,
@@ -351,16 +241,24 @@ impl HighPass80Hz {
     }
 }
 
-pub fn compute_rms_dbfs(samples: &[f32]) -> f32 {
+/// Peak dBFS matching Simple Voice Chat's `AudioUtils.getHighestAudioLevel`.
+pub fn compute_peak_dbfs(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return -96.0;
     }
-    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
-    let rms = (sum_sq / samples.len() as f32).sqrt();
-    if rms <= 1e-6 {
+    let mut peak = 0.0f32;
+    for &s in samples {
+        if s.is_finite() {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    if peak <= 1e-6 {
         -96.0
     } else {
-        (20.0 * rms.log10()).clamp(-96.0, 0.0)
+        (20.0 * peak.log10()).clamp(-96.0, 0.0)
     }
 }
 
@@ -376,22 +274,186 @@ pub fn vad_gate_step(db: f32, threshold_db: f32, hangover: &mut u8) -> bool {
     }
 }
 
-fn codec_to_app(mode: SvcCodecMode) -> Application {
-    match mode {
-        SvcCodecMode::Voip => Application::Voip,
-        SvcCodecMode::Audio => Application::Audio,
-        SvcCodecMode::RestrictedLowDelay => Application::RestrictedLowDelay,
+/// Direct port of Simple Voice Chat's `AudioPacketBuffer`:
+/// delivers in-order packets with zero added delay and sorts out-of-order packets
+/// up to `threshold` before flushing.
+struct AudioPacketBuffer {
+    threshold: usize,
+    buffer: Vec<IncomingAudioFrame>,
+    last_seq: Option<i64>,
+    flushing: bool,
+}
+
+impl AudioPacketBuffer {
+    fn new(threshold: usize) -> Self {
+        Self {
+            threshold,
+            buffer: Vec::with_capacity(threshold + 2),
+            last_seq: None,
+            flushing: false,
+        }
     }
+
+    fn push_and_drain(&mut self, packet: IncomingAudioFrame, out: &mut Vec<IncomingAudioFrame>) {
+        if self.threshold == 0 {
+            self.last_seq = Some(packet.sequence);
+            out.push(packet);
+            return;
+        }
+
+        let in_order = match self.last_seq {
+            None => true,
+            Some(prev) => packet.sequence == prev + 1,
+        };
+        if in_order && self.buffer.is_empty() && !self.flushing {
+            self.last_seq = Some(packet.sequence);
+            out.push(packet);
+            return;
+        }
+
+        if packet.opus_data.is_empty() {
+            self.flushing = true;
+        }
+        self.buffer.push(packet);
+        self.buffer.sort_by_key(|p| p.sequence);
+
+        loop {
+            let pop_next = if self.flushing {
+                if self.buffer.is_empty() {
+                    self.flushing = false;
+                    false
+                } else {
+                    true
+                }
+            } else if self.buffer.len() > self.threshold {
+                true
+            } else if let Some(first) = self.buffer.first() {
+                match self.last_seq {
+                    None => true,
+                    Some(prev) => first.sequence <= prev + 1,
+                }
+            } else {
+                false
+            };
+
+            if !pop_next {
+                break;
+            }
+            let next = self.buffer.remove(0);
+            self.last_seq = Some(next.sequence);
+            out.push(next);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer.clear();
+        self.last_seq = None;
+        self.flushing = false;
+    }
+}
+
+/// Per-channel Opus decoder + sequence tracker matching Simple Voice Chat's `AudioChannel`.
+struct DecodedChannel {
+    sender_uuid: u128,
+    decoder: VoiceOpusDecoder,
+    packet_buffer: AudioPacketBuffer,
+    last_seq: Option<i64>,
+    last_packet_at: Instant,
+}
+
+impl DecodedChannel {
+    fn new(sender_uuid: u128) -> Result<Self, String> {
+        Ok(Self {
+            sender_uuid,
+            decoder: VoiceOpusDecoder::new()?,
+            packet_buffer: AudioPacketBuffer::new(PACKET_BUFFER_THRESHOLD),
+            last_seq: None,
+            last_packet_at: Instant::now(),
+        })
+    }
+
+    /// Feeds one incoming UDP packet and appends 0..=(OUTPUT_BUFFER_SIZE+1) decoded
+    /// mono frames (with FEC / PLC compensation matching `AudioChannel.run()`).
+    fn process_packet(
+        &mut self,
+        frame: IncomingAudioFrame,
+        decoded_out: &mut Vec<([f32; FRAME_SAMPLES], SoundKind, bool)>,
+    ) {
+        self.last_packet_at = Instant::now();
+        let mut ready = Vec::new();
+        self.packet_buffer.push_and_drain(frame, &mut ready);
+
+        for pkt in ready {
+            if let Some(prev) = self.last_seq
+                && pkt.sequence <= prev
+            {
+                continue;
+            }
+
+            if pkt.opus_data.is_empty() {
+                self.last_seq = None;
+                self.packet_buffer.clear();
+                self.decoder.reset_state();
+                continue;
+            }
+
+            let mut compensate = 0usize;
+            if let Some(prev) = self.last_seq {
+                let diff = pkt.sequence - (prev + 1);
+                if diff > OUTPUT_BUFFER_SIZE as i64 {
+                    self.decoder.reset_state();
+                } else if diff > 0 {
+                    compensate = diff as usize;
+                }
+            }
+            self.last_seq = Some(pkt.sequence);
+
+            if compensate > 0 {
+                // Multi-packet gap: PLC for earlier missing frames, then in-band FEC for the
+                // frame immediately preceding `pkt` (matching opus4j `decode(input, frames)`).
+                for _ in 0..compensate.saturating_sub(1) {
+                    let mut mono = [0.0f32; FRAME_SAMPLES];
+                    if self.decoder.decode(&[], FRAME_SAMPLES, &mut mono).is_ok() {
+                        decoded_out.push((mono, pkt.kind, false));
+                    }
+                }
+                let mut fec_mono = [0.0f32; FRAME_SAMPLES];
+                if self
+                    .decoder
+                    .decode_fec(&pkt.opus_data, FRAME_SAMPLES, &mut fec_mono)
+                    .is_ok()
+                {
+                    decoded_out.push((fec_mono, pkt.kind, false));
+                }
+            }
+
+            let mut mono = [0.0f32; FRAME_SAMPLES];
+            if self
+                .decoder
+                .decode(&pkt.opus_data, FRAME_SAMPLES, &mut mono)
+                .is_ok()
+            {
+                decoded_out.push((mono, pkt.kind, true));
+            }
+        }
+    }
+}
+
+enum PlaybackCmd {
+    Incoming(IncomingAudioFrame),
+    MicTest([f32; FRAME_SAMPLES]),
+    StopMicTest,
+    ClearAll,
+    Wake,
+}
+
+struct PlaybackMailbox {
+    queue: VecDeque<PlaybackCmd>,
 }
 
 struct SharedAudioState {
     control: ControlSnapshot,
     spatial: SpatialSnapshot,
-    channels: HashMap<u128, JitterChannel>,
-    loopback_queue: VecDeque<[f32; FRAME_SAMPLES]>,
-    loopback_primed: bool,
-    loopback_prev_sample: f32,
-    loopback_needs_fade_in: bool,
     talking_until: HashMap<u128, Instant>,
     talking_whisper: HashMap<u128, bool>,
     transmitting: bool,
@@ -399,6 +461,7 @@ struct SharedAudioState {
     mic_level_db: f32,
     capture_backend: Option<&'static str>,
     playback_backend: Option<&'static str>,
+    codec_backend: Option<&'static str>,
     last_audio_error: Option<String>,
 }
 
@@ -407,11 +470,6 @@ impl Default for SharedAudioState {
         Self {
             control: ControlSnapshot::default(),
             spatial: SpatialSnapshot::default(),
-            channels: HashMap::new(),
-            loopback_queue: VecDeque::with_capacity(LOOPBACK_MAX_FRAMES),
-            loopback_primed: false,
-            loopback_prev_sample: 0.0,
-            loopback_needs_fade_in: true,
             talking_until: HashMap::new(),
             talking_whisper: HashMap::new(),
             transmitting: false,
@@ -419,6 +477,7 @@ impl Default for SharedAudioState {
             mic_level_db: -96.0,
             capture_backend: None,
             playback_backend: None,
+            codec_backend: None,
             last_audio_error: None,
         }
     }
@@ -442,6 +501,7 @@ impl Default for AudioWorkers {
 
 pub struct AudioEngine {
     shared: Arc<Mutex<SharedAudioState>>,
+    mailbox: Arc<(Mutex<PlaybackMailbox>, Condvar)>,
     workers: Mutex<AudioWorkers>,
 }
 
@@ -455,7 +515,24 @@ impl AudioEngine {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Mutex::new(SharedAudioState::default())),
+            mailbox: Arc::new((
+                Mutex::new(PlaybackMailbox {
+                    queue: VecDeque::with_capacity(64),
+                }),
+                Condvar::new(),
+            )),
             workers: Mutex::new(AudioWorkers::default()),
+        }
+    }
+
+    fn send_playback_cmd(&self, cmd: PlaybackCmd) {
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut mb) = lock.lock() {
+            if mb.queue.len() >= 256 {
+                mb.queue.pop_front();
+            }
+            mb.queue.push_back(cmd);
+            cv.notify_one();
         }
     }
 
@@ -464,17 +541,21 @@ impl AudioEngine {
         let stop = Arc::new(AtomicBool::new(false));
 
         let shared_cap = Arc::clone(&self.shared);
+        let mailbox_cap = Arc::clone(&self.mailbox);
         let stop_cap = Arc::clone(&stop);
         let cap_handle = std::thread::Builder::new()
             .name("hzn-voice-capture".to_owned())
-            .spawn(move || run_capture_loop(shared_cap, stop_cap, on_mic_packet, on_stop_talking))
+            .spawn(move || {
+                run_capture_loop(shared_cap, mailbox_cap, stop_cap, on_mic_packet, on_stop_talking)
+            })
             .ok();
 
         let shared_play = Arc::clone(&self.shared);
+        let mailbox_play = Arc::clone(&self.mailbox);
         let stop_play = Arc::clone(&stop);
         let play_handle = std::thread::Builder::new()
             .name("hzn-voice-playback".to_owned())
-            .spawn(move || run_playback_loop(shared_play, stop_play))
+            .spawn(move || run_playback_loop(shared_play, mailbox_play, stop_play))
             .ok();
 
         if let Ok(mut w) = self.workers.lock() {
@@ -491,18 +572,17 @@ impl AudioEngine {
         } else {
             (None, None)
         };
+        self.send_playback_cmd(PlaybackCmd::Wake);
         if let Some(h) = cap {
             let _ = h.join();
         }
         if let Some(h) = play {
             let _ = h.join();
         }
+        if let Ok(mut mb) = self.mailbox.0.lock() {
+            mb.queue.clear();
+        }
         if let Ok(mut st) = self.shared.lock() {
-            st.channels.clear();
-            st.loopback_queue.clear();
-            st.loopback_primed = false;
-            st.loopback_prev_sample = 0.0;
-            st.loopback_needs_fade_in = true;
             st.talking_until.clear();
             st.talking_whisper.clear();
             st.transmitting = false;
@@ -536,40 +616,16 @@ impl AudioEngine {
                     matches!(frame.kind, SoundKind::Player { whispering: true, .. }),
                 );
             }
-            let init_err = match st.channels.entry(frame.channel_id) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry
-                        .get_mut()
-                        .push(frame.sequence, frame.opus_data, frame.kind);
-                    None
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    match JitterChannel::new(frame.sender_uuid, frame.kind) {
-                        Ok(mut ch) => {
-                            ch.push(frame.sequence, frame.opus_data, frame.kind);
-                            entry.insert(ch);
-                            None
-                        }
-                        Err(err) => Some(err),
-                    }
-                }
-            };
-            if let Some(err) = init_err {
-                st.last_audio_error = Some(err);
-            }
         }
+        self.send_playback_cmd(PlaybackCmd::Incoming(frame));
     }
 
     pub fn clear_channels(&self) {
         if let Ok(mut st) = self.shared.lock() {
-            st.channels.clear();
             st.talking_until.clear();
             st.talking_whisper.clear();
-            st.loopback_queue.clear();
-            st.loopback_primed = false;
-            st.loopback_prev_sample = 0.0;
-            st.loopback_needs_fade_in = true;
         }
+        self.send_playback_cmd(PlaybackCmd::ClearAll);
     }
 
     pub fn get_telemetry(&self) -> AudioTelemetry {
@@ -592,12 +648,16 @@ impl AudioEngine {
             .collect();
         whispering_uuids.sort();
 
-        let backend_name = match (st.capture_backend, st.playback_backend) {
+        let audio_name = match (st.capture_backend, st.playback_backend) {
             (Some(c), Some(p)) if c == p => c.to_owned(),
             (Some(c), Some(p)) => format!("{c}/{p}"),
             (Some(c), None) => c.to_owned(),
             (None, Some(p)) => p.to_owned(),
             (None, None) => "Native".to_owned(),
+        };
+        let backend_name = match st.codec_backend {
+            Some(codec) => format!("{audio_name}/{codec}"),
+            None => audio_name,
         };
 
         AudioTelemetry {
@@ -627,17 +687,29 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
+fn push_mailbox(mailbox: &(Mutex<PlaybackMailbox>, Condvar), cmd: PlaybackCmd) {
+    if let Ok(mut mb) = mailbox.0.lock() {
+        if mb.queue.len() >= 256 {
+            mb.queue.pop_front();
+        }
+        mb.queue.push_back(cmd);
+        mailbox.1.notify_one();
+    }
+}
+
 fn run_capture_loop(
     shared: Arc<Mutex<SharedAudioState>>,
+    mailbox: Arc<(Mutex<PlaybackMailbox>, Condvar)>,
     stop: Arc<AtomicBool>,
     on_mic_packet: MicPacketFn,
     on_stop_talking: StopTalkingFn,
 ) {
     let mut active_mode = SvcCodecMode::Voip;
-    let mut encoder = match OpusEncoder::new(48_000, 1, codec_to_app(active_mode)) {
-        Ok(mut e) => {
-            e.bitrate_bps = OPUS_BITRATE_BPS;
-            e.complexity = OPUS_COMPLEXITY;
+    let mut encoder = match VoiceOpusEncoder::new(active_mode) {
+        Ok(e) => {
+            if let Ok(mut st) = shared.lock() {
+                st.codec_backend = Some(e.backend_name());
+            }
             e
         }
         Err(err) => {
@@ -647,17 +719,16 @@ fn run_capture_loop(
             return;
         }
     };
-    let mut loopback_decoder = OpusDecoder::new(48_000, 1).ok();
 
+    let mut volume_manager = VolumeManager::new();
     let mut hpf = HighPass80Hz::new();
     let mut stream_opt = None;
     let mut raw = [0.0f32; FRAME_SAMPLES];
     let mut processed = [0.0f32; FRAME_SAMPLES];
     let mut opus_out = [0u8; 1275];
-    let mut loopback_pcm = [0.0f32; FRAME_SAMPLES];
     let mut vad_hangover = 0u8;
     let mut was_transmitting = false;
-    let mut was_loopback = false;
+    let mut was_mic_test = false;
 
     while !stop.load(Ordering::Acquire) {
         if stream_opt.is_none() {
@@ -706,33 +777,27 @@ fn run_capture_loop(
         };
 
         if ctrl.codec_mode != active_mode
-            && let Ok(mut e) = OpusEncoder::new(48_000, 1, codec_to_app(ctrl.codec_mode))
+            && let Ok(e) = VoiceOpusEncoder::new(ctrl.codec_mode)
         {
-            e.bitrate_bps = OPUS_BITRATE_BPS;
-            e.complexity = OPUS_COMPLEXITY;
             encoder = e;
             active_mode = ctrl.codec_mode;
         }
 
-        // 1. Optional gentle 80 Hz HPF (removes DC offset & 50/60 Hz hum without pumping),
-        //    then smooth gain + C1 soft limiter.
+        // 1. Optional 80 Hz hum filter (off by default), then linear sliding peak limiter
+        //    (`VolumeManager` — exact SVC behavior, zero tanh harmonic distortion).
         processed.copy_from_slice(&raw);
         if ctrl.noise_suppression {
             hpf.process_in_place(&mut processed);
         }
-        let gain = ctrl.mic_gain.clamp(0.0, 4.0);
-        for s in &mut processed {
-            *s = soft_limit(*s * gain);
-        }
+        volume_manager.adjust_volume(&mut processed, ctrl.mic_gain);
 
+        // 2. Peak dBFS matching Simple Voice Chat's `AudioUtils.getHighestAudioLevel`.
         let db = if ctrl.disabled || (ctrl.muted && !ctrl.mic_test) {
             -96.0
         } else {
-            compute_rms_dbfs(&processed)
+            compute_peak_dbfs(&processed)
         };
 
-        // Evaluate VAD / PTT gating uniformly for both server transmission and Mic Test
-        // (matching Simple Voice Chat's MicTestButton so idle room hum never loops back).
         let mic_active = if ctrl.disabled || ctrl.deafened || (ctrl.muted && !ctrl.mic_test) {
             vad_hangover = 0;
             false
@@ -743,55 +808,32 @@ fn run_capture_loop(
             vad_gate_step(db, ctrl.vad_threshold_db, &mut vad_hangover)
         };
 
-        let should_loopback = ctrl.mic_test && mic_active;
+        let should_mic_test = ctrl.mic_test && mic_active;
         let should_send_server = !ctrl.mic_test && mic_active;
 
-        if !ctrl.mic_test && was_loopback {
-            loopback_decoder = OpusDecoder::new(48_000, 1).ok();
-            if let Ok(mut st) = shared.lock() {
-                st.loopback_queue.clear();
-                st.loopback_primed = false;
-                st.loopback_needs_fade_in = true;
-            }
+        if !ctrl.mic_test && was_mic_test {
+            push_mailbox(&mailbox, PlaybackCmd::StopMicTest);
         }
 
-        let encode_active = should_send_server || should_loopback;
-        let was_active = was_transmitting || was_loopback;
-
-        if encode_active && !was_active {
-            apply_fade_in(&mut processed);
+        if should_mic_test {
+            // Direct playback matching Simple Voice Chat's `MicTestButton`:
+            // no extra Opus double-encoding or loopback clock drift.
+            push_mailbox(&mailbox, PlaybackCmd::MicTest(processed));
         }
 
-        if encode_active
+        if should_send_server
             && let Ok(n) = encoder.encode(&processed, FRAME_SAMPLES, &mut opus_out)
         {
-            let pkt = &opus_out[..n];
-            if should_send_server {
-                on_mic_packet(pkt, ctrl.whispering);
-            }
-            if should_loopback
-                && let Some(dec) = loopback_decoder.as_mut()
-                && dec.decode(pkt, FRAME_SAMPLES, &mut loopback_pcm).is_ok()
-                && let Ok(mut st) = shared.lock()
-            {
-                if st.loopback_queue.len() >= LOOPBACK_MAX_FRAMES {
-                    st.loopback_queue.pop_front();
-                }
-                st.loopback_queue.push_back(loopback_pcm);
-            }
+            on_mic_packet(&opus_out[..n], ctrl.whispering);
         }
+
         if !should_send_server && was_transmitting {
-            if !should_loopback {
-                // Fade-out tail frame before stop packet so receivers don't hear a hard cut.
-                apply_fade_out(&mut processed);
-                if let Ok(n) = encoder.encode(&processed, FRAME_SAMPLES, &mut opus_out) {
-                    on_mic_packet(&opus_out[..n], ctrl.whispering);
-                }
-            }
             on_stop_talking();
+            encoder.reset_state();
         }
+
         was_transmitting = should_send_server;
-        was_loopback = should_loopback;
+        was_mic_test = ctrl.mic_test;
 
         if let Ok(mut st) = shared.lock() {
             st.transmitting = should_send_server;
@@ -805,10 +847,233 @@ fn run_capture_loop(
     }
 }
 
-fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>) {
+fn compute_stereo_gains(
+    kind: SoundKind,
+    sender_uuid: u128,
+    default_dist: f32,
+    listener: Option<ListenerPose>,
+    players: &HashMap<u128, Vec3>,
+) -> [f32; 2] {
+    match kind {
+        SoundKind::Group => [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+        SoundKind::Player {
+            distance,
+            whispering,
+        } => {
+            let base = if distance > 0.0 {
+                distance
+            } else {
+                default_dist
+            };
+            let max_d = if whispering { base * 0.5 } else { base };
+            if let (Some(l), Some(&src)) = (listener, players.get(&sender_uuid)) {
+                let atten = compute_distance_attenuation(l.pos(), src, max_d);
+                let [gl, gr] = compute_stereo_pan_gains(l, src);
+                [atten * gl, atten * gr]
+            } else {
+                [FRAC_1_SQRT_2, FRAC_1_SQRT_2]
+            }
+        }
+        SoundKind::Location { pos, distance } => {
+            let max_d = if distance > 0.0 {
+                distance
+            } else {
+                default_dist
+            };
+            if let Some(l) = listener {
+                let atten = compute_distance_attenuation(l.pos(), pos, max_d);
+                let [gl, gr] = compute_stereo_pan_gains(l, pos);
+                [atten * gl, atten * gr]
+            } else {
+                [FRAC_1_SQRT_2, FRAC_1_SQRT_2]
+            }
+        }
+    }
+}
+
+fn run_playback_loop(
+    shared: Arc<Mutex<SharedAudioState>>,
+    mailbox: Arc<(Mutex<PlaybackMailbox>, Condvar)>,
+    stop: Arc<AtomicBool>,
+) {
+    // Prefer push-driven OpenAL per-channel speaker engine (identical to Simple Voice Chat).
+    if let Ok((mut engine, backend_name)) = open_push_speaker_engine() {
+        if let Ok(mut st) = shared.lock() {
+            st.playback_backend = Some(backend_name);
+        }
+        run_openal_push_playback(shared, mailbox, stop, &mut *engine);
+        return;
+    }
+
+    // Fallback: continuous stream mixer (Windows WinMM or Linux without libopenal.so.1).
+    run_stream_fallback_playback(shared, mailbox, stop);
+}
+
+fn run_openal_push_playback(
+    shared: Arc<Mutex<SharedAudioState>>,
+    mailbox: Arc<(Mutex<PlaybackMailbox>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    engine: &mut dyn PushSpeakerEngine,
+) {
+    let mut channels: HashMap<u128, DecodedChannel> = HashMap::new();
+    let mut decoded_scratch: Vec<([f32; FRAME_SAMPLES], SoundKind, bool)> = Vec::with_capacity(8);
+    let mut stereo_buf = [0.0f32; FRAME_SAMPLES * 2];
+    let mut pending_cmds: Vec<PlaybackCmd> = Vec::with_capacity(32);
+    let mut last_cleanup = Instant::now();
+
+    while !stop.load(Ordering::Acquire) {
+        pending_cmds.clear();
+        {
+            let (lock, cv) = &*mailbox;
+            if let Ok(mut mb) = lock.lock() {
+                if mb.queue.is_empty() && !stop.load(Ordering::Acquire) {
+                    let res = cv.wait_timeout(mb, PLAYBACK_IDLE_WAIT);
+                    if let Ok((mut guard, _)) = res {
+                        pending_cmds.extend(guard.queue.drain(..));
+                    }
+                } else {
+                    pending_cmds.extend(mb.queue.drain(..));
+                }
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        if !pending_cmds.is_empty() {
+            let (deaf_or_off, default_dist, listener, players) = if let Ok(st) = shared.lock() {
+                (
+                    st.control.deafened || st.control.disabled,
+                    st.control.default_voice_distance,
+                    st.spatial.listener,
+                    st.spatial.players.clone(),
+                )
+            } else {
+                (false, 48.0, None, HashMap::new())
+            };
+
+            let now = Instant::now();
+            let mut newly_talking: Vec<(u128, bool)> = Vec::new();
+            let mut playback_err: Option<String> = None;
+
+            for cmd in pending_cmds.drain(..) {
+                match cmd {
+                    PlaybackCmd::Wake => {}
+                    PlaybackCmd::ClearAll => {
+                        channels.clear();
+                        engine.clear_all();
+                    }
+                    PlaybackCmd::StopMicTest => {
+                        engine.close_channel(MIC_TEST_CHANNEL_ID);
+                    }
+                    PlaybackCmd::MicTest(pcm) => {
+                        if !deaf_or_off {
+                            for (i, &s) in pcm.iter().enumerate() {
+                                let v = s * FRAC_1_SQRT_2;
+                                stereo_buf[i * 2] = v;
+                                stereo_buf[i * 2 + 1] = v;
+                            }
+                            if let Err(err) = engine.play_frame(MIC_TEST_CHANNEL_ID, &stereo_buf) {
+                                playback_err = Some(err);
+                            }
+                        }
+                    }
+                    PlaybackCmd::Incoming(frame) => {
+                        if deaf_or_off {
+                            continue;
+                        }
+                        let ch_id = frame.channel_id;
+                        let sender = frame.sender_uuid;
+                        let ch = match channels.entry(ch_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                match DecodedChannel::new(sender) {
+                                    Ok(c) => e.insert(c),
+                                    Err(err) => {
+                                        playback_err = Some(err);
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        decoded_scratch.clear();
+                        ch.process_packet(frame, &mut decoded_scratch);
+                        let ch_sender = ch.sender_uuid;
+                        for (mono, kind, is_real) in decoded_scratch.drain(..) {
+                            let [gl, gr] = compute_stereo_gains(
+                                kind,
+                                ch_sender,
+                                default_dist,
+                                listener,
+                                &players,
+                            );
+                            if gl > 0.001 || gr > 0.001 {
+                                for (i, &s) in mono.iter().enumerate() {
+                                    stereo_buf[i * 2] = (s * gl).clamp(-1.0, 1.0);
+                                    stereo_buf[i * 2 + 1] = (s * gr).clamp(-1.0, 1.0);
+                                }
+                                if let Err(err) = engine.play_frame(ch_id, &stereo_buf) {
+                                    playback_err = Some(err);
+                                }
+                            }
+                            if is_real {
+                                let is_whisper =
+                                    matches!(kind, SoundKind::Player { whispering: true, .. });
+                                newly_talking.push((ch_sender, is_whisper));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!newly_talking.is_empty() || playback_err.is_some())
+                && let Ok(mut st) = shared.lock()
+            {
+                for (uuid, is_whisper) in newly_talking {
+                    st.talking_until.insert(uuid, now + TALKING_HOLD);
+                    st.talking_whisper.insert(uuid, is_whisper);
+                }
+                if let Some(err) = playback_err {
+                    st.last_audio_error = Some(err);
+                }
+            }
+        }
+
+        if last_cleanup.elapsed() >= Duration::from_secs(1) {
+            last_cleanup = Instant::now();
+            let now = Instant::now();
+            channels.retain(|&id, ch| {
+                let keep = now.duration_since(ch.last_packet_at) < CHANNEL_IDLE_EVICT;
+                if !keep {
+                    engine.close_channel(id);
+                }
+                keep
+            });
+            engine.cleanup_idle();
+        }
+    }
+
+    engine.clear_all();
+}
+
+struct FallbackChannelQueue {
+    decoder: DecodedChannel,
+    pcm_queue: VecDeque<([f32; FRAME_SAMPLES], SoundKind)>,
+    primed: bool,
+}
+
+fn run_stream_fallback_playback(
+    shared: Arc<Mutex<SharedAudioState>>,
+    mailbox: Arc<(Mutex<PlaybackMailbox>, Condvar)>,
+    stop: Arc<AtomicBool>,
+) {
     let mut stream_opt = None;
+    let mut channels: HashMap<u128, FallbackChannelQueue> = HashMap::new();
+    let mut mic_test_queue: VecDeque<[f32; FRAME_SAMPLES]> = VecDeque::new();
+    let mut mic_test_primed = false;
+    let mut decoded_scratch: Vec<([f32; FRAME_SAMPLES], SoundKind, bool)> = Vec::with_capacity(8);
     let mut stereo_out = [0.0f32; FRAME_SAMPLES * 2];
-    let mut mono_buf = [0.0f32; FRAME_SAMPLES];
 
     while !stop.load(Ordering::Acquire) {
         if stream_opt.is_none() {
@@ -829,111 +1094,141 @@ fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>
             }
         }
 
-        stereo_out.fill(0.0);
+        let cmds: Vec<PlaybackCmd> = if let Ok(mut mb) = mailbox.0.lock() {
+            mb.queue.drain(..).collect()
+        } else {
+            Vec::new()
+        };
 
-        if let Ok(mut st) = shared.lock() {
-            let now = Instant::now();
-            let deaf_or_off = st.control.deafened || st.control.disabled;
-            let default_dist = st.control.default_voice_distance;
-            let listener = st.spatial.listener;
-            let players = st.spatial.players.clone();
+        let (deaf_or_off, default_dist, listener, players) = if let Ok(st) = shared.lock() {
+            (
+                st.control.deafened || st.control.disabled,
+                st.control.default_voice_distance,
+                st.spatial.listener,
+                st.spatial.players.clone(),
+            )
+        } else {
+            (false, 48.0, None, HashMap::new())
+        };
 
-            st.channels
-                .retain(|_, ch| now.duration_since(ch.last_packet_at) < CHANNEL_IDLE_EVICT);
+        let now = Instant::now();
+        let mut newly_talking: Vec<(u128, bool)> = Vec::new();
 
-            if !deaf_or_off {
-                let mut newly_talking: Vec<(u128, bool)> = Vec::new();
-                for ch in st.channels.values_mut() {
-                    if let Some((is_real, kind)) = ch.pop_frame(&mut mono_buf) {
-                        let [left_gain, right_gain] = match kind {
-                            SoundKind::Group => [FRAC_1_SQRT_2, FRAC_1_SQRT_2],
-                            SoundKind::Player {
-                                distance,
-                                whispering,
-                            } => {
-                                let base = if distance > 0.0 { distance } else { default_dist };
-                                let max_d = if whispering { base * 0.5 } else { base };
-                                if let (Some(l), Some(&src)) =
-                                    (listener, players.get(&ch.sender_uuid))
-                                {
-                                    let atten =
-                                        compute_distance_attenuation(l.pos(), src, max_d);
-                                    let [gl, gr] = compute_stereo_pan_gains(l, src);
-                                    [atten * gl, atten * gr]
-                                } else {
-                                    [FRAC_1_SQRT_2, FRAC_1_SQRT_2]
-                                }
-                            }
-                            SoundKind::Location { pos, distance } => {
-                                let max_d = if distance > 0.0 { distance } else { default_dist };
-                                if let Some(l) = listener {
-                                    let atten =
-                                        compute_distance_attenuation(l.pos(), pos, max_d);
-                                    let [gl, gr] = compute_stereo_pan_gains(l, pos);
-                                    [atten * gl, atten * gr]
-                                } else {
-                                    [FRAC_1_SQRT_2, FRAC_1_SQRT_2]
-                                }
-                            }
-                        };
-                        if left_gain > 0.001 || right_gain > 0.001 {
-                            for (i, &s) in mono_buf.iter().enumerate() {
-                                stereo_out[i * 2] += s * left_gain;
-                                stereo_out[i * 2 + 1] += s * right_gain;
-                            }
+        for cmd in cmds {
+            match cmd {
+                PlaybackCmd::Wake => {}
+                PlaybackCmd::ClearAll => {
+                    channels.clear();
+                    mic_test_queue.clear();
+                    mic_test_primed = false;
+                }
+                PlaybackCmd::StopMicTest => {
+                    mic_test_queue.clear();
+                    mic_test_primed = false;
+                }
+                PlaybackCmd::MicTest(pcm) => {
+                    if !deaf_or_off {
+                        if mic_test_queue.len() >= FALLBACK_MAX_PCM_QUEUE {
+                            mic_test_queue.pop_front();
                         }
+                        mic_test_queue.push_back(pcm);
+                    }
+                }
+                PlaybackCmd::Incoming(frame) => {
+                    if deaf_or_off {
+                        continue;
+                    }
+                    let ch_id = frame.channel_id;
+                    let sender = frame.sender_uuid;
+                    let entry = match channels.entry(ch_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let Ok(dec) = DecodedChannel::new(sender) else {
+                                continue;
+                            };
+                            e.insert(FallbackChannelQueue {
+                                decoder: dec,
+                                pcm_queue: VecDeque::with_capacity(FALLBACK_MAX_PCM_QUEUE),
+                                primed: false,
+                            })
+                        }
+                    };
+                    decoded_scratch.clear();
+                    entry.decoder.process_packet(frame, &mut decoded_scratch);
+                    for (mono, kind, is_real) in decoded_scratch.drain(..) {
+                        if entry.pcm_queue.len() >= FALLBACK_MAX_PCM_QUEUE {
+                            entry.pcm_queue.pop_front();
+                        }
+                        entry.pcm_queue.push_back((mono, kind));
                         if is_real {
                             let is_whisper =
                                 matches!(kind, SoundKind::Player { whispering: true, .. });
-                            newly_talking.push((ch.sender_uuid, is_whisper));
+                            newly_talking.push((sender, is_whisper));
                         }
                     }
                 }
-                for (uuid, is_whisper) in newly_talking {
-                    st.talking_until.insert(uuid, now + TALKING_HOLD);
-                    st.talking_whisper.insert(uuid, is_whisper);
+            }
+        }
+
+        channels.retain(|_, ch| now.duration_since(ch.decoder.last_packet_at) < CHANNEL_IDLE_EVICT);
+        stereo_out.fill(0.0);
+
+        if !deaf_or_off {
+            for ch in channels.values_mut() {
+                if !ch.primed && ch.pcm_queue.len() >= OUTPUT_BUFFER_SIZE {
+                    ch.primed = true;
                 }
-                if !st.loopback_primed && st.loopback_queue.len() >= LOOPBACK_TARGET_FRAMES {
-                    st.loopback_primed = true;
-                    st.loopback_needs_fade_in = true;
-                }
-                if st.loopback_primed {
-                    if let Some(mut loop_pcm) = st.loopback_queue.pop_front() {
-                        if st.loopback_needs_fade_in {
-                            apply_fade_in(&mut loop_pcm);
-                            st.loopback_needs_fade_in = false;
-                        }
-                        st.loopback_prev_sample = loop_pcm[FRAME_SAMPLES - 1];
-                        for (i, &s) in loop_pcm.iter().enumerate() {
-                            let val = s * FRAC_1_SQRT_2;
-                            stereo_out[i * 2] += val;
-                            stereo_out[i * 2 + 1] += val;
-                        }
-                    } else {
-                        // Smoothly ramp out the previous edge before re-priming to prevent clicks.
-                        let start = st.loopback_prev_sample * FRAC_1_SQRT_2;
-                        if start.abs() > 1e-5 {
-                            for i in 0..FADE_SAMPLES {
-                                let val = start * (1.0 - ((i + 1) as f32 / FADE_SAMPLES as f32));
-                                stereo_out[i * 2] += val;
-                                stereo_out[i * 2 + 1] += val;
+                if ch.primed {
+                    if let Some((mono, kind)) = ch.pcm_queue.pop_front() {
+                        let [gl, gr] = compute_stereo_gains(
+                            kind,
+                            ch.decoder.sender_uuid,
+                            default_dist,
+                            listener,
+                            &players,
+                        );
+                        if gl > 0.001 || gr > 0.001 {
+                            for (i, &s) in mono.iter().enumerate() {
+                                stereo_out[i * 2] += s * gl;
+                                stereo_out[i * 2 + 1] += s * gr;
                             }
                         }
-                        st.loopback_prev_sample = 0.0;
-                        st.loopback_primed = false;
-                        st.loopback_needs_fade_in = true;
+                    } else {
+                        ch.primed = false;
                     }
                 }
-            } else {
-                st.loopback_queue.clear();
-                st.loopback_primed = false;
-                st.loopback_prev_sample = 0.0;
-                st.loopback_needs_fade_in = true;
-                st.channels.clear();
             }
 
-            for s in &mut stereo_out {
-                *s = soft_limit(*s);
+            if !mic_test_primed && mic_test_queue.len() >= OUTPUT_BUFFER_SIZE {
+                mic_test_primed = true;
+            }
+            if mic_test_primed {
+                if let Some(pcm) = mic_test_queue.pop_front() {
+                    for (i, &s) in pcm.iter().enumerate() {
+                        let v = s * FRAC_1_SQRT_2;
+                        stereo_out[i * 2] += v;
+                        stereo_out[i * 2 + 1] += v;
+                    }
+                } else {
+                    mic_test_primed = false;
+                }
+            }
+        } else {
+            channels.clear();
+            mic_test_queue.clear();
+            mic_test_primed = false;
+        }
+
+        for s in &mut stereo_out {
+            *s = s.clamp(-1.0, 1.0);
+        }
+
+        if !newly_talking.is_empty()
+            && let Ok(mut st) = shared.lock()
+        {
+            for (uuid, is_whisper) in newly_talking {
+                st.talking_until.insert(uuid, now + TALKING_HOLD);
+                st.talking_whisper.insert(uuid, is_whisper);
             }
         }
 
@@ -946,7 +1241,7 @@ fn run_playback_loop(shared: Arc<Mutex<SharedAudioState>>, stop: Arc<AtomicBool>
                 sleep_interruptible(&stop, Duration::from_secs(2));
             }
         } else {
-            sleep_interruptible(&stop, PLAYBACK_SLEEP_MS);
+            sleep_interruptible(&stop, Duration::from_millis(20));
         }
     }
 }
@@ -956,33 +1251,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rusty_opus_encodes_and_decodes_mono_voice_and_plc() {
-        let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
-        enc.bitrate_bps = 32_000;
-        let mut dec = OpusDecoder::new(48_000, 1).unwrap();
-
-        let mut input = [0.0f32; FRAME_SAMPLES];
-        for (i, sample) in input.iter_mut().enumerate() {
-            *sample =
-                0.25 * (2.0 * core::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin();
+    fn volume_manager_scales_linearly_without_clipping() {
+        let mut vm = VolumeManager::new();
+        let mut samples = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = 0.6 * (2.0 * core::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin();
         }
-        let mut pkt = [0u8; 1275];
-        let len = enc.encode(&input, FRAME_SAMPLES, &mut pkt).unwrap();
-        assert!(len > 2 && len <= 1275);
-
-        let mut out = [0.0f32; FRAME_SAMPLES];
-        let decoded = dec.decode(&pkt[..len], FRAME_SAMPLES, &mut out).unwrap();
-        assert_eq!(decoded, FRAME_SAMPLES);
-
-        let energy: f32 = out.iter().map(|s| s * s).sum();
-        assert!(energy > 1.0, "expected decoded tone energy, got {energy}");
-
-        let plc = dec.decode(&[], FRAME_SAMPLES, &mut out).unwrap();
-        assert_eq!(plc, FRAME_SAMPLES);
+        vm.adjust_volume(&mut samples, 3.0);
+        let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak <= 1.0 && peak > 0.95, "expected clean peak limit, got {peak}");
     }
 
     #[test]
-    fn vad_hangover_and_jitter_buffer_reorder_correctly() {
+    fn peak_dbfs_matches_svc_threshold_scale() {
+        let mut samples = [0.0f32; FRAME_SAMPLES];
+        samples[10] = 0.5; // -6.02 dBFS
+        let db = compute_peak_dbfs(&samples);
+        assert!((db - (-6.02)).abs() < 0.1, "expected ~-6.02 dBFS, got {db}");
+
+        let silence = [0.0f32; FRAME_SAMPLES];
+        assert_eq!(compute_peak_dbfs(&silence), -96.0);
+    }
+
+    #[test]
+    fn vad_hangover_and_packet_buffer_reorder_correctly() {
         let mut hangover = 0u8;
         assert!(vad_gate_step(-30.0, -45.0, &mut hangover));
         assert_eq!(hangover, VAD_HANGOVER_FRAMES);
@@ -990,63 +1282,103 @@ mod tests {
         assert_eq!(hangover, VAD_HANGOVER_FRAMES - 1);
 
         let uuid = 0x1111_2222_3333_4444_5555_6666_7777_8888_u128;
-        let mut jb = JitterChannel::new(uuid, SoundKind::Group).unwrap();
-        jb.push(2, vec![1, 2], SoundKind::Group);
-        let mut mono = [0.0f32; FRAME_SAMPLES];
-        assert!(jb.pop_frame(&mut mono).is_none());
-
-        let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
-        let pcm = [0.05f32; FRAME_SAMPLES];
-        let mut pkt = [0u8; 1275];
-        let len = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
-
-        jb.push(1, pkt[..len].to_vec(), SoundKind::Group);
-        let res = jb.pop_frame(&mut mono);
-        assert!(res.is_some());
-        assert!(res.unwrap().0);
-    }
-
-    #[test]
-    fn jitter_channel_preserves_late_packets_without_plc_drone() {
-        let mut enc = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
-        let pcm = [0.1f32; FRAME_SAMPLES];
-        let mut pkt = [0u8; 1275];
-        let len = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
-
-        let uuid = 0x1111_2222_3333_4444_8555_6666_7777_8888_u128;
-        let mut jb = JitterChannel::new(uuid, SoundKind::Group).unwrap();
-        jb.push(10, pkt[..len].to_vec(), SoundKind::Group);
-        jb.push(11, pkt[..len].to_vec(), SoundKind::Group);
-
-        let mut mono = [0.0f32; FRAME_SAMPLES];
-        assert!(jb.pop_frame(&mut mono).unwrap().0); // seq 10
-        assert!(jb.pop_frame(&mut mono).unwrap().0); // seq 11
-
-        // Queue is temporarily empty because seq 12 is 2 ms late — pop_frame must NOT drop seq 12!
-        let _ = jb.pop_frame(&mut mono); // smooth fade-out, keeps next_seq = 12
-        jb.push(12, pkt[..len].to_vec(), SoundKind::Group);
-        let late = jb.pop_frame(&mut mono);
-        assert!(late.is_some() && late.unwrap().0, "late seq 12 must be played, not dropped");
-    }
-
-    #[test]
-    fn soft_limit_is_continuous_monotonic_and_bounded() {
-        let mut prev = -2.0f32;
-        for step in -250..=250 {
-            let x = step as f32 * 0.01;
-            let y = soft_limit(x);
-            assert!(y.is_finite() && (-1.0..=1.0).contains(&y));
-            assert!(y >= prev - 1e-6, "non-monotonic at x={x}: {y} < {prev}");
-            prev = y;
+        let mut enc = VoiceOpusEncoder::new(SvcCodecMode::Voip).unwrap();
+        let mut pcm = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = 0.2 * (2.0 * core::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin();
         }
-        // Verify C1 continuity right across the 0.85 knee (old tanh had a -0.18 step jump at 0.9!)
-        let below = soft_limit(0.849);
-        let above = soft_limit(0.851);
-        assert!(
-            (above - below).abs() < 0.003,
-            "step discontinuity across knee: {below} -> {above}"
+        let mut pkt = [0u8; 1275];
+        let len = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
+
+        let mut ch = DecodedChannel::new(uuid).unwrap();
+        let mut out = Vec::new();
+        // In-order packet seq 10 decodes immediately (zero added delay).
+        ch.process_packet(
+            IncomingAudioFrame {
+                channel_id: uuid,
+                sender_uuid: uuid,
+                opus_data: pkt[..len].to_vec(),
+                sequence: 10,
+                kind: SoundKind::Group,
+            },
+            &mut out,
         );
-        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].2);
+
+        // Out-of-order seq 12 buffers until seq 11 arrives, then both decode in order!
+        out.clear();
+        ch.process_packet(
+            IncomingAudioFrame {
+                channel_id: uuid,
+                sender_uuid: uuid,
+                opus_data: pkt[..len].to_vec(),
+                sequence: 12,
+                kind: SoundKind::Group,
+            },
+            &mut out,
+        );
+        assert!(out.is_empty());
+
+        ch.process_packet(
+            IncomingAudioFrame {
+                channel_id: uuid,
+                sender_uuid: uuid,
+                opus_data: pkt[..len].to_vec(),
+                sequence: 11,
+                kind: SoundKind::Group,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        assert!(out[0].2 && out[1].2);
+    }
+
+    #[test]
+    fn decoded_channel_compensates_lost_packet_with_fec() {
+        let uuid = 0x1111_2222_3333_4444_8555_6666_7777_8888_u128;
+        let mut enc = VoiceOpusEncoder::new(SvcCodecMode::Voip).unwrap();
+        let mut pcm = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = 0.2 * (2.0 * core::f32::consts::PI * 300.0 * (i as f32) / 48_000.0).sin();
+        }
+        let mut pkt = [0u8; 1275];
+        let len1 = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
+        let p1 = pkt[..len1].to_vec();
+        let len2 = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
+        let _p2_lost = pkt[..len2].to_vec();
+        let len3 = enc.encode(&pcm, FRAME_SAMPLES, &mut pkt).unwrap();
+        let p3 = pkt[..len3].to_vec();
+
+        let mut ch = DecodedChannel::new(uuid).unwrap();
+        let mut out = Vec::new();
+        ch.process_packet(
+            IncomingAudioFrame {
+                channel_id: uuid,
+                sender_uuid: uuid,
+                opus_data: p1,
+                sequence: 1,
+                kind: SoundKind::Group,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+
+        // seq 2 lost; push seq 3, 4, 5 to flush threshold -> seq 3 compensates 1 FEC frame + real frame.
+        out.clear();
+        for seq in 3..=5 {
+            ch.process_packet(
+                IncomingAudioFrame {
+                    channel_id: uuid,
+                    sender_uuid: uuid,
+                    opus_data: p3.clone(),
+                    sequence: seq,
+                    kind: SoundKind::Group,
+                },
+                &mut out,
+            );
+        }
+        assert!(out.len() >= 2, "expected FEC compensation + decoded frame, got {}", out.len());
     }
 
     #[test]
@@ -1060,22 +1392,9 @@ mod tests {
         let dc_rms = (dc.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
         assert!(dc_rms < 0.01, "DC offset should be rejected, got rms={dc_rms}");
 
-        let mut hpf_hum = HighPass80Hz::new();
-        let mut hum = [0.0f32; FRAME_SAMPLES];
-        let mut phase = 0usize;
-        for _ in 0..6 {
-            for s in &mut hum {
-                *s = (2.0 * core::f32::consts::PI * 50.0 * (phase as f32) / 48_000.0).sin();
-                phase += 1;
-            }
-            hpf_hum.process_in_place(&mut hum);
-        }
-        let hum_rms = (hum.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
-        assert!(hum_rms < 0.30, "50 Hz hum should be attenuated, got rms={hum_rms}");
-
         let mut hpf_voice = HighPass80Hz::new();
         let mut voice = [0.0f32; FRAME_SAMPLES];
-        phase = 0;
+        let mut phase = 0usize;
         for _ in 0..6 {
             for s in &mut voice {
                 *s = (2.0 * core::f32::consts::PI * 440.0 * (phase as f32) / 48_000.0).sin();

@@ -410,6 +410,7 @@ jobs:
                   "src/lib.rs",
                   "src/audio_backend.rs",
                   "src/audio_engine.rs",
+                  "src/opus_codec.rs",
                   "src/svc_client.rs",
                   "src/svc_packets.rs",
                   "src/crypto.rs",
