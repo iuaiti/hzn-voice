@@ -75,16 +75,17 @@ impl SpectralDenoiser {
             prob_count += 1;
         }
 
-        if apply_denoise && self.out_queue.len() >= samples.len() {
-            for (dst, src) in samples.iter_mut().zip(self.out_queue.drain(..samples.len())) {
+        let out_len = samples.len();
+        if apply_denoise && self.out_queue.len() >= out_len {
+            for (dst, src) in samples.iter_mut().zip(self.out_queue.drain(..out_len)) {
                 *dst = if src.is_finite() {
                     src.clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
             }
-        } else if self.out_queue.len() >= samples.len() {
-            self.out_queue.drain(..samples.len());
+        } else if self.out_queue.len() >= out_len {
+            self.out_queue.drain(..out_len);
         }
 
         if prob_count > 0 {
@@ -267,7 +268,8 @@ fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool)
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_dsp_ffi {
-    use core::ffi::{CStr, CString, c_int, c_void};
+    use core::ffi::{CStr, c_int, c_void};
+    use std::ffi::CString;
 
     const RNNOISE_FRAME_SIZE: usize = 480;
 
