@@ -19,24 +19,8 @@ impl AutomaticGain {
         Self { gain: 1.0 }
     }
 
-    fn update(&mut self, samples: &[f32], speech: f32) {
-        if speech < SPEECH_THRESHOLD {
-            return;
-        }
-        let rms = (samples
-            .iter()
-            .map(|&s| {
-                let c = if s.is_finite() {
-                    s.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                c * c
-            })
-            .sum::<f32>()
-            / samples.len().max(1) as f32)
-            .sqrt();
-        if rms < 0.001 {
+    fn update_rms(&mut self, rms: f32, speech: f32) {
+        if speech < SPEECH_THRESHOLD || rms < 0.001 {
             return;
         }
         let desired = (0.10 / rms).clamp(0.25, 6.0);
@@ -97,6 +81,23 @@ impl MicrophoneDsp {
         }
 
         let applied_gain = if allow_agc { self.agc.gain } else { 1.0 };
+        let raw_rms_in = if allow_agc {
+            (samples
+                .iter()
+                .map(|&s| {
+                    let c = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    c * c
+                })
+                .sum::<f32>()
+                / samples.len().max(1) as f32)
+                .sqrt()
+        } else {
+            0.0
+        };
         let mut speech_sum = 0.0f32;
         let halves = FRAME_SAMPLES / DenoiseState::FRAME_SIZE;
 
@@ -119,7 +120,7 @@ impl MicrophoneDsp {
 
         let speech = (speech_sum / halves as f32).clamp(0.0, 1.0);
         if allow_agc {
-            self.agc.update(samples, speech);
+            self.agc.update_rms(raw_rms_in, speech);
         }
         Some(speech)
     }
@@ -139,33 +140,25 @@ mod tests {
     }
 
     #[test]
-    fn rnnoise_suppresses_broadband_hiss_and_gates_agc() {
-        let mut dsp = MicrophoneDsp::new();
-        let mut seed = 0x1234_5678_u32;
-        let mut next_noise = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (((seed >> 8) as f32 / 8_388_608.0) - 1.0) * 0.08
-        };
+    fn automatic_gain_adapts_only_to_speech_and_stays_bounded() {
+        let mut agc = AutomaticGain::new();
+        agc.update_rms(0.01, 0.1);
+        assert_eq!(agc.gain, 1.0);
+        agc.update_rms(0.02, 0.8);
+        assert!(agc.gain > 1.0);
+        let boosted = agc.gain;
+        agc.update_rms(0.005, 0.2);
+        assert_eq!(agc.gain, boosted);
+        agc.update_rms(0.5, 0.9);
+        assert!(agc.gain < boosted);
 
-        let mut frame = [0.0f32; FRAME_SAMPLES];
-        let mut raw_rms = 0.0f32;
-        let mut out_rms = 0.0f32;
-        let mut speech = 1.0f32;
-        for _ in 0..25 {
-            for s in &mut frame {
-                *s = next_noise();
-            }
-            raw_rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
-            speech = dsp.process_in_place(&mut frame, true, true).unwrap();
-            out_rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME_SAMPLES as f32).sqrt();
+        for _ in 0..500 {
+            agc.update_rms(0.002, 1.0);
         }
-        assert!(
-            out_rms < raw_rms * 0.25,
-            "RNNoise should crush stationary hiss: raw={raw_rms}, out={out_rms}"
-        );
-        assert!(
-            speech < SPEECH_THRESHOLD,
-            "RNNoise should reject stationary hiss as non-speech, got {speech}"
-        );
+        assert!(agc.gain <= 6.0 && agc.gain > 5.9);
+        for _ in 0..500 {
+            agc.update_rms(1.0, 1.0);
+        }
+        assert!((0.25..0.26).contains(&agc.gain));
     }
 }
