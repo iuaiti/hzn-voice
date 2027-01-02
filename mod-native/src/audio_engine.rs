@@ -441,7 +441,7 @@ impl DecodedChannel {
 
 enum PlaybackCmd {
     Incoming(IncomingAudioFrame),
-    MicTest([f32; FRAME_SAMPLES]),
+    MicTest(Box<[f32; FRAME_SAMPLES]>),
     StopMicTest,
     ClearAll,
     Wake,
@@ -818,7 +818,7 @@ fn run_capture_loop(
         if should_mic_test {
             // Direct playback matching Simple Voice Chat's `MicTestButton`:
             // no extra Opus double-encoding or loopback clock drift.
-            push_mailbox(&mailbox, PlaybackCmd::MicTest(processed));
+            push_mailbox(&mailbox, PlaybackCmd::MicTest(Box::new(processed)));
         }
 
         if should_send_server
@@ -1131,7 +1131,7 @@ fn run_stream_fallback_playback(
                         if mic_test_queue.len() >= FALLBACK_MAX_PCM_QUEUE {
                             mic_test_queue.pop_front();
                         }
-                        mic_test_queue.push_back(pcm);
+                        mic_test_queue.push_back(*pcm);
                     }
                 }
                 PlaybackCmd::Incoming(frame) => {
